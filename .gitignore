@@ -1,0 +1,9 @@
+# Builds are published as GitHub Releases, not committed
+*.asi
+*.dll
+*.zip
+*.log
+mod/
+release/
+build/
+hotload/

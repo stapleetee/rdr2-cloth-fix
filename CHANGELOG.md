@@ -1,0 +1,54 @@
+# Changelog
+
+Test builds (0.x) were made in an interactive session with in-game testing after each step.
+
+## 1.5-beta2 (2026-12-16, in testing)
+- Pin follow: cloth parts pinned to the body (collars, bandanas, coat shoulders) follow the body every frame and only
+  the free swing runs at 30 Hz, so bandanas no longer clip into the face. The pinned vertices are read from the game's
+  cloth data (new `PinFollow`, default 1). Horse manes, whose pins lie on a line, keep the 1.4 blending (`PinLineShape`).
+- Safety for other game versions: the log warns when the game version is not the tested 1.0.1491.50 (the mod still
+  runs); every code pattern must match exactly once, otherwise the mod stays off; the two hand-written entry hooks
+  realign the stack themselves; the startup wait for the game's code is a cheap probe and ends after 2 minutes.
+- Log for bug reports: game exe version, size, PE time and store files at startup, and where each code pattern
+  matched (or that it was missing or ambiguous). The version warning is in the log only: nothing on screen.
+- README: compatibility section (not compatible with "Saint Denis Police Uniform and John's Coat Physics Fix"),
+  fresh INI with all keys, no F11 anywhere.
+
+## 1.4 (2026-12-14)
+- World cloth smoothing: the game simulates gun straps, gear and tents only every few frames; on the frames
+  in between the cloth is now blended toward its newest state (new `SmoothWorldCloth`, default 1,
+  replaces `InterpolateOther`).
+- Housekeeping: one source for release and test builds (`-DCLOTHFIX_DEV`), removed unused leftovers
+  (frame-time pattern, dead fields), blend buffer table 512 -> 2048 (towns have ~300 cloth pieces),
+  the toggle key only reacts while the game window is in front, more log counters.
+
+## 1.3 (2026-12-09)
+- World cloth (gun straps, gear, tents, flags) now runs at the game's own rate by default (`HoldOther=0`).
+  Testing showed horse manes are character cloth, so they stay on the fix (30 Hz with smoothing) together
+  with the player's coat.
+
+## 1.2 (2026-12-09)
+- Fix: world cloth the game simulates only every few frames (gun straps etc.) updated at 2-4 FPS, because the
+  mod's 30 Hz steps and the game's own frame skipping beat against each other. A step the game skips is now
+  carried over to the next frame where the game really simulates.
+
+## 1.1 (2026-12-09)
+- World cloth split by the game's cloth type: horse manes and other cloth on moving things are held to
+  30 Hz, tents, flags and awnings run at the game's own rate (new `HoldOther`, default 2).
+- Safety: smoothing buffers are recycled, and offsets are only written when the cloth data still matches
+  what the mod last wrote (fixes possible memory corruption when the game reuses cloth memory).
+- Scheduler gives each piece 30 steps/s from real elapsed time, so cloth the game updates less often
+  keeps its own rate.
+
+## 1.0 (2026-12-08)
+- Cleanup release: FixedRate holding of the cloth simulation at 30 Hz, interpolation between steps,
+  per-frame body correction held to physics steps, F8 toggle with optional modifier, INI, README.
+
+## Test builds
+- 0.1–0.5: scaling the step/damping/solver constants by frame time. Changed the look but never matched 30 FPS.
+- 0.6–0.7: skipping whole cloth jobs per instance at 30 Hz. Exact timing but ghosting (render double buffer).
+- 0.8–0.10: holding only the simulation call on both cloth paths. 0.10 = first build that looked like 30 FPS.
+- 0.11–0.14: interpolation. 0.14 applies the blend as an offset over the game's per-frame changes.
+- 0.15–0.19: jitter hunt with a write watcher. 0.19 holds the per-frame correction too: jitter gone.
+- 0.20–0.25: tent/camp cloth regression. 0.25 leaves world cloth at the game's rate.
+- 0.26–0.28: cloth type detection (manes held again), Valentine crash hardening.
