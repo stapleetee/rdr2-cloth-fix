@@ -73,6 +73,3 @@ log): add `-DCLOTHFIX_DEV`. Hot-load plugin for DiagLoader (experimental builds 
 Thanks to the people behind these projects. ClothFix uses no code from them, but making it would have been much harder without:
 - [x64dbg](https://github.com/x64dbg/x64dbg): the game exe is encrypted on disk, so the cloth code could only be read from a memory dump made with x64dbg.
 - [rage-parser-dumps](https://github.com/alexguirre/rage-parser-dumps) by alexguirre: names and layout of the game's cloth structures for the exact game build, which pointed the way to the cloth code.
-- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) by ThirteenAG: loads the mod into the game.
-- [ScriptHookRDR2](http://www.dev-c.com/rdr2/scripthookrdr2/) by Alexander Blade: the other ASI loader the mod works with.
-- [MinGW-w64](https://www.mingw-w64.org/): the compiler the mod is built with.
