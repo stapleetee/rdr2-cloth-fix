@@ -1,0 +1,69 @@
+name: Release
+
+# Manual only: Actions > Release > Run workflow.
+# Builds ClothFix.asi from the chosen ref and publishes a GitHub Release
+# with ClothFix-<version>.zip (ClothFix.asi + ClothFix.ini + README.md).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 1.5-beta2 (tag becomes v<version>)"
+        required: true
+      ref:
+        description: "Branch, tag or commit to build"
+        required: true
+        default: main
+      prerelease:
+        description: "Mark as pre-release (beta)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Check tag is free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release v$VERSION already exists"; exit 1
+          fi
+
+      - name: Install mingw-w64
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+
+      - name: Build
+        run: |
+          mkdir -p out
+          x86_64-w64-mingw32-gcc -O2 -shared -s -static-libgcc -o out/ClothFix.asi src/clothfix.c -lversion
+          cp src/ClothFix.ini README.md out/
+          ls -l out
+
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: cd out && zip -9 "../ClothFix-$VERSION.zip" ClothFix.asi ClothFix.ini README.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          flag=""
+          [ "$PRERELEASE" = "true" ] && flag="--prerelease"
+          gh release create "v$VERSION" "ClothFix-$VERSION.zip" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" \
+            --title "ClothFix $VERSION" \
+            --notes "Install: copy ClothFix.asi and ClothFix.ini next to RDR2.exe (needs an ASI loader). See README.md and CHANGELOG.md." \
+            $flag
