@@ -43,8 +43,6 @@ Delete `ClothFix.asi`, `ClothFix.ini` and `ClothFix.log` from the game folder.
 | HoldOther | 0 | World cloth (tents, flags, gun straps, gear): 0 = game's own rate; 1 = all held to RefHz; 2 = all but static cloth held. Horse manes are character cloth and always get the fix |
 | ToggleKey | 119 (F8) | In-game toggle key, 0 = none |
 | ToggleModifier | none | Optional key held with ToggleKey: none, alt, ctrl or shift |
-| PinFollow | 1 | Cloth parts pinned to the body (collars, bandanas, coat shoulders) follow the body every frame; only the free swing runs at RefHz. Prevents clipping |
-| PinLineShape | 0.3 | Pieces whose pins lie almost on a line (horse manes) skip PinFollow, which would make them shimmer. Experiments only |
 | LogStats | 0 | Write statistics to the log every 10 s |
 
 ## How it works
@@ -52,19 +50,23 @@ The game simulates every cloth piece once per rendered frame with a fixed step, 
 cloth gets four times as many steps per second as at 30 FPS. The mod lets each cloth piece
 simulate only 30 times per second. On the frames in between, the game's cloth job still runs
 (so the two render copies stay in sync), but the simulation and its per-frame correction are skipped.
-On those frames the mod shows a blend of the last two simulated shapes. The blend is added as an
-offset and removed again before the next step, so the physics only ever sees its real state.
+Clothes of people (coats, bandanas, dresses) are drawn every frame as the body's current pose plus the cloth's
+offset from the body, blended between the last two physics steps, so they follow the body smoothly and never
+clip in steps. The physics state itself is never changed: the shown shape is written only for the game's render
+copy, the light normals are rebuilt from it with the game's own function, and the real state is put back before the
+next step. Each piece's owner (player, NPC, horse, other animal) is read from the game; horse manes and other
+animal cloth get a plain blend of the last two shapes instead, which does not shimmer.
 World cloth (gun straps, gear, tents, flags) keeps the game's own rate, which is already only
-every few frames; on the frames in between the mod blends it the same way. Parts of character cloth that the game
-pins to the body follow the body on every frame, so only the free swing is held. Slow motion (Dead Eye etc.) is
+every few frames; on the frames in between the mod blends it. The ends of a gun strap, which the game attaches
+to the weapon on every frame, are left exactly where the game puts them. Slow motion (Dead Eye etc.) is
 left to the game. All game code locations are found by byte patterns that must each match exactly once; if one is
 missing or ambiguous, the log says `not installed` and the game runs unmodified.
 
 ## Building
 Release: `x86_64-w64-mingw32-gcc -O2 -shared -s -static-libgcc -o ClothFix.asi src/clothfix.c -lversion`, ship it with `src/ClothFix.ini`.
 
-Test build (extra keys F9 mane rule on/off, F10 pin follow on/off, F12 exclude one piece, per-piece statistics in the
-log): add `-DCLOTHFIX_DEV`. Hot-load plugin for DiagLoader (experimental builds only): add `-DCLOTHFIX_DEV -DCLOTHFIX_HOT
+Test build (extra keys F7 coat trace, F9 normals fix on/off, F10 riding mode, F12 blend progress mode, per-piece
+statistics in the log): add `-DCLOTHFIX_DEV`. Hot-load plugin for DiagLoader (experimental builds only): add `-DCLOTHFIX_DEV -DCLOTHFIX_HOT
 -Itools/diagloader`, output `ClothFixHot.dll`.
 
 `tools/` has the developer tools (GfxDiag diagnostics, DiagLoader hot-load), see `tools/README.md`. Changes: CHANGELOG.md.

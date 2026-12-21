@@ -43,7 +43,7 @@ static HANDLE g_thr;
 #define CF_EXPORT __declspec(dllexport)
 #endif
 
-#define CF_VER "1.5-dev17n"
+#define CF_VER "1.6-beta1"
 #define CF_TESTED "1.0.1491.50"
 #define INST_N 1024
 #define MAX_CLOTHS 4   // cloth arrays tracked per instance
@@ -87,7 +87,7 @@ static volatile LONG g_skinCalls = 0;   // A: world cloth (straps, gear, tents),
 
 typedef struct { void *cloth; int n; float *pold, *pnew, *pw, *kv, *kd; int valid; uint64_t used;
                  float *pre; uint8_t *pin; int pinObs, npin; float *off; int *nearv; int nearN, fm; float *dv; float shape; int shapeN; int *knn; int nearK;
-                 int gpin; int okind;
+                 int gpin; int okind; int strap; uint8_t *gdrv;   // strap: gun strap (world cloth type 8), gdrv: per vertex, frames the game moved it between its steps
                  // probe1: skinning call args seen last time, per-frame body-target motion, arg changes
                  float *sim, *bo, *bn, *tg, *last, *last2; int lastOk2; float R[9]; int bdHave, tgFresh, disp, lastOk; double mStep, mHeld; int nStep, nHeld;
                  uint64_t sk[8]; void *skOwnM; float *skPrev; int skN, skHave; volatile LONG skCalls, skHeld, skChg, skChgMask, skMotN; float skMotSum, skMotMax; } ClothBuf;   // gpin: pin count read from the game (-1 = not yet, pins inferred)
@@ -192,11 +192,19 @@ static int is_mane(const ClothBuf *c) { if (g_ownerRule && g_ownOk) return c->ok
 // dev14: body display for character cloth except on horses/animals (those keep the mane handling, owner rule)
 static int inst_animal(int idx) { return g_ownerRule && g_ownOk && (g_inst[idx].okind == OW_HORSE || g_inst[idx].okind == OW_ANIMAL); }
 static int g_maneGame = 0;
-static int is_pin(const ClothBuf *c, int i) { return c->pinObs > 0 && c->pin[i] && !is_mane(c); }
+// Gun straps: the game re-attaches a strap's ends to the weapon EVERY frame (0x114a65c writes vertices 0-7 from two
+// strap bones of the weapon), also on frames where it skips the strap simulation. Those vertices must stay exactly
+// where the game puts them; blending them pulled the ends off the gun. A strap vertex the game changes on two
+// skipped frames counts as game-driven (gdrv >= 2) and is treated as a pin.
+static int is_pin(const ClothBuf *c, int i) {
+    if (c->strap) return c->gdrv && c->gdrv[i] >= 2;
+    return c->pinObs > 0 && c->pin[i] && !is_mane(c);
+}
 // (Re)allocate a buffer's arrays for n vertices. Returns 0 on failure.
 static int cb_ensure(ClothBuf *c, int n) {
     if (c->n == n && c->pold) return 1;
     free(c->pold); free(c->pnew); free(c->pw); free(c->kv); free(c->kd); free(c->pre); free(c->pin); free(c->off); free(c->nearv); free(c->dv); free(c->knn); c->knn = NULL; c->nearK = 0;
+    free(c->gdrv); c->gdrv = calloc((size_t)n, 1);
     free(c->sim); free(c->bo); free(c->bn); free(c->tg); free(c->last); free(c->last2); c->last = malloc((size_t)n * 16); c->last2 = malloc((size_t)n * 16); c->lastOk = 0; c->lastOk2 = 0; c->sim = malloc((size_t)n * 16); c->bo = malloc((size_t)n * 16); c->bn = malloc((size_t)n * 16); c->tg = malloc((size_t)n * 16);
     c->bdHave = 0; c->tgFresh = 0; c->disp = 0;
     c->gpin = -1;
@@ -204,7 +212,7 @@ static int cb_ensure(ClothBuf *c, int n) {
     c->pold = malloc((size_t)n * 16); c->pnew = malloc((size_t)n * 16); c->pw = malloc((size_t)n * 16);
     c->kv = malloc((size_t)n * 4); c->kd = malloc((size_t)n * 4); c->pre = malloc((size_t)n * 16); c->pin = malloc((size_t)n);
     c->n = n; c->valid = 0; c->pinObs = 0; c->npin = 0;
-    if (!c->pold || !c->pnew || !c->pw || !c->kv || !c->kd || !c->pre || !c->pin || !c->off || !c->nearv || !c->dv || !c->sim || !c->bo || !c->bn || !c->tg || !c->last) { c->n = 0; return 0; }
+    if (!c->pold || !c->pnew || !c->pw || !c->kv || !c->kd || !c->pre || !c->pin || !c->off || !c->nearv || !c->dv || !c->sim || !c->bo || !c->bn || !c->tg || !c->last || !c->gdrv) { c->n = 0; return 0; }
     memset(c->pin, 1, (size_t)n); memset(c->kv, 0, (size_t)n * 4); memset(c->kd, 0, (size_t)n * 4);
     return 1;
 }
@@ -220,12 +228,14 @@ static void shift(ClothBuf *c, float *pos, float k) {   // pos += (old - new) * 
     }
     memcpy(c->pw, pos, (size_t)c->n * 16);
 }
-static volatile LONG g_frozen = 0;
+static volatile LONG g_frozen = 0, g_strapEnds = 0;   // g_strapEnds: gun strap vertices found to be moved by the game every frame (normally 8 per strap)
 // Held frame: move every vertex to blend factor 'target', except vertices whose last blend step the
 // game pushed back (collision with the body): those keep their factor until the next physics step.
 static void blend_to(ClothBuf *c, float *pos, float target) {
     for (int i = 0; i < c->n; i++) {
         float *p = pos + i * 4, *o = c->pold + i * 4, *w = c->pnew + i * 4, *q = c->pw + i * 4;
+        if (c->strap && c->gdrv[i] < 2 && (fabsf(p[0] - q[0]) > 1e-5f || fabsf(p[1] - q[1]) > 1e-5f || fabsf(p[2] - q[2]) > 1e-5f)) {
+            if (++c->gdrv[i] >= 2) { c->kd[i] = 0; InterlockedIncrement(&g_strapEnds); continue; } }   // the game moved it since our last write
         if (c->kd[i] > 1e29f || is_pin(c, i)) continue;                         // frozen until next physics step / pinned
         float dx = (o[0] - w[0]) * c->kd[i], dy = (o[1] - w[1]) * c->kd[i], dz = (o[2] - w[2]) * c->kd[i];   // our last step
         float nx = p[0] - q[0], ny = p[1] - q[1], nz = p[2] - q[2];                                          // game's nudge since
@@ -709,6 +719,7 @@ void __attribute__((used)) clothfix_post(void *ctrl, uint8_t *a2) {
         if (!c || n <= 0 || n > 16384 || !pos) continue;   // sanity: real cloth has a few hundred verts
         if (!cb_ensure(c, n)) continue;
         c->okind = g_inst[idx].okind;
+        c->strap = !ctx->path && g_inst[idx].ty == 8;
         if (c->valid) memcpy(c->pold, c->pnew, (size_t)n * 16); else memcpy(c->pold, pos, (size_t)n * 16);
         memcpy(c->pnew, pos, (size_t)n * 16);
         c->valid = 1;
@@ -1431,10 +1442,10 @@ static DWORD WINAPI worker(LPVOID unused) {
         if (g_logStats && now - lastT >= 10000) {
             uint64_t h = g_hits, sk = g_skips; double secs = (now - lastT) / 1000.0;
             logf_("cloth jobs %.1f/s, simulated %.1f/s, held A %ld B %ld, blended %ld, frozen verts %ld, corrections held %ld, "
-                  "game skips %ld (smoothed %ld), pin-follow frames %ld (%s), game pin reads %ld, fix %s",
+                  "game skips %ld (smoothed %ld), pin-follow frames %ld (%s), game pin reads %ld, gun strap ends found %ld, fix %s",
                   (h - lastHits) / secs, ((h - lastHits) - (sk - lastSkips)) / secs, (long)g_holdA, (long)g_holdB,
                   (long)g_interp, (long)g_frozen, (long)g_projHeld, (long)g_skipSeen, (long)g_skipBlend, (long)g_pinFrames, g_pinFollow ? "on" : "off",
-                  (long)g_skinCalls, g_enabled ? "ON" : "OFF");
+                  (long)g_skinCalls, (long)g_strapEnds, g_enabled ? "ON" : "OFF");
 #ifdef CLOTHFIX_DEV
             for (int i = 0; i < INST_N; i++) if (g_inst[i].key && g_inst[i].calls) {
                 ClothBuf *cb0 = g_inst[i].ncl ? cb_get(g_inst[i].cloths[0], 0) : NULL;

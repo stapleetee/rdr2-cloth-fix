@@ -2,7 +2,11 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
-## 1.6 (in development; dev17n = best build so far, 2026-12-21)
+## 1.6-beta1 (2026-12-21, in testing)
+- Gun straps: the game re-attaches a strap's ends to the weapon on every frame, also on frames where it skips the
+  strap simulation. Those points are now left exactly where the game puts them (they were blended like loose
+  cloth, which pulled the ends off the gun); the rest of the strap is still smoothed.
+- `PinFollow` and `PinLineShape` are gone from the INI: body display and the owner lookup replace them.
 - Body display for people's cloth (coats, bandanas): the 30 Hz simulation is never changed. Each frame the cloth
   is drawn as the body's current pose plus the blended offset between the last two physics steps, and the real
   simulation state is put back before the game simulates again. Fixes the steppy winter coat opening, coat parts
