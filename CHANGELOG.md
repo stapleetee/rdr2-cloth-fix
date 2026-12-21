@@ -2,7 +2,16 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
-## 1.6-beta2 (2026-12-22, in testing)
+## 1.6-beta4 (2026-12-22, in testing)
+- Cleanup of the wagon cover code and its comments, INI and README; cloth motion is the same as in beta3. Whether a
+  cover gets its extra simulations is now decided per piece instead of by a flag shared by all cloth.
+
+## 1.6-beta3 (2026-12-22)
+- Wagon covers no longer clip through the wooden hoops and rails on bumps. The cover hangs on hoop bones that wobble
+  on every frame, but the game simulates it only about 60 times a second, so above 60 fps it trailed them by a frame.
+  It is now simulated on every frame, as at 30 fps. Gun straps keep the game's rate plus smoothing.
+
+## 1.6-beta2 (2026-12-22)
 - Fix: after Dead Eye, F8 off and on, or cloth that was out of use for a moment, horse manes and straps no longer
   blend in their old shape for one physics step.
 - Fix: turning the fix off (F8) or entering slow motion hands the game the real physics state instead of the shown

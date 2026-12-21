@@ -14,7 +14,7 @@
 //    between ("held" frames) the game's cloth job still runs (render copies, flags, bookkeeping), but its simulation
 //    call and its per-frame correction are skipped.
 //  * World cloth (tents, flags, gun straps, gear) keeps the game's own rate by default: the game already simulates
-//    it only every few frames.
+//    it only every few frames. Wagon covers are the exception: they are simulated on every frame.
 //  * Clothes of people are shown by "body display": the body's pose of this frame plus the cloth's offset from the
 //    body, blended between the last two steps.
 //  * Animal cloth (manes) and world cloth get a "plain blend" between the last two simulated shapes.
@@ -43,7 +43,7 @@ static HANDLE g_thr;
 #define CF_EXPORT __declspec(dllexport)
 #endif
 
-#define CF_VER "1.6-beta2"
+#define CF_VER "1.6-beta4"
 #define CF_TESTED "1.0.1491.50"
 
 // ---- game structures (b1491.50) ----
@@ -62,7 +62,9 @@ enum {
 };
 enum { CT_STATIC = 1, CT_CHARACTER = 2, CT_PROP = 8 };   // tents, flags, awnings / clothes, manes / gun straps, gear
 #define MAX_VERTS 16384         // sanity limit; real cloth has a few hundred vertices
+#define COVER_MIN_VERTS 100     // CT_PROP pieces this large are wagon covers (585 vertices); gun straps have about 40
 #define AT(type, p, off) (*(type *)((uint8_t *)(p) + (off)))
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 // ---- settings (ClothFix.ini) ----
 static volatile LONG g_enabled = 1;
@@ -84,6 +86,7 @@ static char (*g_jobFn)(uint8_t *);         // the game's cloth job wrapper
 static struct {
     volatile LONG jobs, held, heldWorld, heldChar, corrHeld;        // scheduler
     volatile LONG blended, frozen, gameSkips, skipsBlended;         // plain blend
+    volatile LONG coverSims;                                        // wagon covers: simulations the game would skip
     volatile LONG bdSteps, bdShown, bdRestored, bdPlain, bdNoData, bdAbort, bdChanged, normals;   // body display
 } g_st;
 static volatile LONG g_strapEnds = 0;      // gun strap vertices found to be moved by the game every frame (8 per strap)
@@ -154,18 +157,22 @@ static Inst *inst_get(void *key, int64_t now) {
     return NULL;
 }
 static int is_animal(const Inst *in) { return in->okind == OW_HORSE || in->okind == OW_ANIMAL; }
+// Known from its first simulation on (the vertex count comes from there).
+static int is_cover(const Inst *in) { return in->type == CT_PROP && in->ncl > 0 && in->ncnt[0] >= COVER_MIN_VERTS; }
 
 // Per-job context (thread local while the game's job runs).
 typedef struct {
     Inst *in;                       // NULL = unknown piece
     int hold;                       // held frame
-    int path;                       // 1 = character cloth
+    int path;                       // simulation call it reached: 0 = A world cloth, 1 = B character cloth
     int called;                     // the game reached the simulation call
     int coreless;                   // the simulation call runs without the physics core
     float alpha;                    // blend progress to the next physics step, 0..1
     float alphaSkip;                // the same for frames where the game itself skips world cloth
 } JobCtx;
 static JobCtx *job_ctx(void) { JobCtx *ctx = TlsGetValue(g_tls); return ctx && ctx->in ? ctx : NULL; }
+// Clothes of people are shown by body display, everything else by the plain blend.
+static int uses_bd(const Inst *in, int path) { return path && !is_animal(in); }
 
 // ---- blend buffers: one per position array ----
 #define CB_BITS 11
@@ -341,7 +348,9 @@ static void bd_compose(ClothBuf *c, float *pos, float a) {   // pos holds the si
         const float *g = c->tg + i * 4, *mn = c->bn + i * 4, *mo = c->bdHave >= 2 ? c->bo + i * 4 : mn;
         float v[3], *p = pos + i * 4;
         for (int k = 0; k < 3; k++) v[k] = g[k] + mo[k] + (mn[k] - mo[k]) * a;
-        float x = v[0] * R[0] + v[1] * R[3] + v[2] * R[6], y = v[0] * R[1] + v[1] * R[4] + v[2] * R[7], z = v[0] * R[2] + v[1] * R[5] + v[2] * R[8];
+        float x = v[0] * R[0] + v[1] * R[3] + v[2] * R[6];
+        float y = v[0] * R[1] + v[1] * R[4] + v[2] * R[7];
+        float z = v[0] * R[2] + v[1] * R[5] + v[2] * R[8];
         float dx = x - p[0], dy = y - p[1], dz = z - p[2];
         if (!(dx * dx + dy * dy + dz * dz < 4.0f)) {   // > 2 m off (teleport, cut, bad data): show the simulation
             memcpy(pos, c->sim, cb_bytes(c)); c->disp = 0; COUNT(bdAbort); return;
@@ -439,10 +448,9 @@ static char run_job(uint8_t *job, int hold) {
         int64_t iv = oldSim - oldPrev;      // progress over the piece's last real interval, 4 to 500 ms
         if (iv < g_qpf / 250) iv = g_qpf / 250;
         if (iv > g_qpf / 2) iv = g_qpf / 2;
-        double a = (double)(now.QuadPart - oldSim) / (double)iv;
-        ctx.alphaSkip = a < 0 ? 0.0f : a > 1 ? 1.0f : (float)a;
+        ctx.alphaSkip = clampf((float)((double)(now.QuadPart - oldSim) / (double)iv), 0.0f, 1.0f);
         // Exact phase to the next step. A piece at the game's rate has just stepped whenever this is used.
-        ctx.alpha = in->gameRate || in->credit < 0 ? 0.0f : in->credit > 1 ? 1.0f : in->credit;
+        ctx.alpha = in->gameRate ? 0.0f : clampf(in->credit, 0.0f, 1.0f);
         if (!hold && now.QuadPart - oldSim > g_qpf / 1000) { in->prevSim = oldSim; in->simQpc = now.QuadPart; }
         bd_restore(in);
     }
@@ -455,7 +463,7 @@ static char run_job(uint8_t *job, int hold) {
     // back so it lands on the next frame where the game really simulates (otherwise the two patterns
     // beat against each other and the cloth updates only a few times per second).
     if (in && !hold && !ctx.called) {
-        in->credit = in->credit + 1.0f > 1.5f ? 1.5f : in->credit + 1.0f;
+        in->credit = fminf(in->credit + 1.0f, 1.5f);
         in->simQpc = oldSim; in->prevSim = oldPrev;
     }
     return r;
@@ -482,7 +490,7 @@ int __attribute__((used)) clothfix_pre(int path) {
     Inst *in = ctx->in;
     ctx->called = 1; ctx->path = path;
     in->path = path ? PATH_CHARACTER : PATH_WORLD;
-    if (path && !is_animal(in)) return bd_pre(ctx);
+    if (uses_bd(in, path)) return bd_pre(ctx);
     if (ctx->hold) {
         if (path) COUNT(heldChar); else COUNT(heldWorld);
         blend_all(in, blend_factor(path, ctx->alpha), &g_st.blended);
@@ -496,7 +504,7 @@ void __attribute__((used)) clothfix_post(void *ctrl, uint8_t *a2) {
     JobCtx *ctx = job_ctx();
     if (!ctx) return;
     Inst *in = ctx->in;
-    if (ctx->path && !is_animal(in)) { bd_post(ctx); bd_normals(ctrl, a2); return; }
+    if (uses_bd(in, ctx->path)) { bd_post(ctx); bd_normals(ctrl, a2); return; }
     if (ctx->path) in->noData = in->ncl ? 0 : in->noData + 1;
     for (int k = 0; k < in->ncl; k++) {
         ClothBuf *c = cb_get(in->cloths[k], 1);
@@ -530,12 +538,21 @@ int __attribute__((used)) clothfix_correction(void) {
     if (!g_holdCorr || !ctx || !ctx->hold) return 0;
     COUNT(corrHeld); return 1;
 }
-// World cloth: on frames where the game itself skips the simulation call it still updates the render data. The blend
-// then moves toward the newest state, like on our own held frames.
-void __attribute__((used)) clothfix_skipped(void) {
-    COUNT(gameSkips);
+// At the game's own skip of a world cloth simulation. Returns 1 = simulate anyway, 0 = skip.
+// On a skipped frame the game still updates the render data, so the blend moves toward the newest state, like on our
+// own held frames.
+// Wagon covers don't skip: they hang on hoop bones that wobble on every frame, and at the game's ~60 simulations per
+// second the cover trails them by a frame and clips through the wood. Gun straps keep the skips: simulated on every
+// frame they look stiff. With the fix off or in slow motion a job has no context, so the game's choice stands.
+int __attribute__((used)) clothfix_skipped(void) {
     JobCtx *ctx = job_ctx();
+    if (ctx && is_cover(ctx->in)) {
+        if (!ctx->hold) COUNT(coverSims);
+        return 1;
+    }
+    COUNT(gameSkips);
     if (ctx && g_blendWorld) blend_all(ctx->in, blend_factor(0, ctx->hold ? ctx->alpha : ctx->alphaSkip), &g_st.skipsBlended);
+    return 0;
 }
 // The game's skinning call inside the path B simulation (rcx = characterClothController): keep its output (body
 // targets in model space) and the owner rotation for body display.
@@ -544,7 +561,7 @@ static SkinFn g_skinFn;
 static void clothfix_skin(void *ctrl, uint64_t a2, void *mats, uint64_t nv, void *orig, void *bind, uint64_t a7, void *out, void *owner) {
     g_skinFn(ctrl, a2, mats, nv, orig, bind, a7, out, owner);
     JobCtx *ctx = job_ctx(); float *pos; int n;
-    if (!ctx || !ctx->path || is_animal(ctx->in) || !ctrl || !out || !owner) return;
+    if (!ctx || !uses_bd(ctx->in, ctx->path) || !ctrl || !out || !owner) return;
     if (!ctrl_positions(ctrl, &pos, &n) || n != (int)(uint32_t)nv) return;
     const float *M = AT(const float *, owner, OWNER_ROT);
     if (!M) return;
@@ -629,11 +646,11 @@ static int take_step(Inst *in, int64_t now) {
     if (!in->gameRate) {
         // Queued again in the frame of its step (within 1.5 ms): simulate too. Times stay, so the window can't stretch.
         if (now - in->lastSim < g_qpf * 3 / 2000) return 1;
-        double dt = (double)(now - in->queued) / (double)g_qpf;
-        float c = in->credit + (float)(dt > 0.5 ? 0.5 : dt) * g_ref;
+        double dt = fmin((double)(now - in->queued) / (double)g_qpf, 0.5);
+        float c = in->credit + (float)dt * g_ref;
         in->queued = now;
         if (c < 0.999f) { in->credit = c; return 0; }
-        in->credit = c - 1.0f > 0.5f ? 0.5f : c - 1.0f;
+        in->credit = fminf(c - 1.0f, 0.5f);
     } else in->credit = 1.0f;
     in->queued = in->lastSim = now;
     return 1;
@@ -667,24 +684,27 @@ uint64_t g_skipCont = 0, g_skipBack = 0;    // continue (simulate) / skip target
 uint64_t g_simA = 0, g_simB = 0, g_coreA = 0, g_coreB = 0, g_corrA = 0, g_corrB = 0;   // original call targets
 
 // Path A skip test. Replaces 17 bytes at 0x29fa44b: mov r15,[rdx+rax*8]; cmp byte [rbp+0xcf],r12b (r12 = 0); jne skip.
-// Entered by jmp inside the game function; the stack is realigned here (rbx is saved and used as frame).
+// [rbp+0xcf] is the game's skip flag. If clothfix_skipped wants the simulation, the flag is cleared and tested again.
+// Entered by jmp inside the game function; the stack is realigned here (rbx is saved and used as frame). The mov, movups,
+// lea and pop after "test" leave its result in the flags.
 __attribute__((naked)) void clothfix_skiphook(void) {
     __asm__ volatile(
         "mov (%rdx,%rax,8), %r15\n"
-        "cmpb $0, 0xcf(%rbp)\n"
-        "jne 1f\n"
+        "1: cmpb $0, 0xcf(%rbp)\n jne 2f\n"
         "jmp *g_skipCont(%rip)\n"
-        "1: push %rbx\n mov %rsp, %rbx\n"
+        "2: push %rbx\n mov %rsp, %rbx\n"
         "push %rax\n push %rcx\n push %rdx\n push %r8\n push %r9\n push %r10\n push %r11\n"
         "and $-16, %rsp\n sub $0x80, %rsp\n"
         "movups %xmm0, 0x20(%rsp)\n movups %xmm1, 0x30(%rsp)\n movups %xmm2, 0x40(%rsp)\n"
         "movups %xmm3, 0x50(%rsp)\n movups %xmm4, 0x60(%rsp)\n movups %xmm5, 0x70(%rsp)\n"
-        "call clothfix_skipped\n"
+        "call clothfix_skipped\n test %eax, %eax\n"
         "movups 0x20(%rsp), %xmm0\n movups 0x30(%rsp), %xmm1\n movups 0x40(%rsp), %xmm2\n"
         "movups 0x50(%rsp), %xmm3\n movups 0x60(%rsp), %xmm4\n movups 0x70(%rsp), %xmm5\n"
         "lea -0x38(%rbx), %rsp\n"
         "pop %r11\n pop %r10\n pop %r9\n pop %r8\n pop %rdx\n pop %rcx\n pop %rax\n pop %rbx\n"
-        "jmp *g_skipBack(%rip)\n");
+        "jz 3f\n"
+        "movb $0, 0xcf(%rbp)\n jmp 1b\n"
+        "3: jmp *g_skipBack(%rip)\n");
 }
 
 // Wrapper for a simulation call: clothfix_pre, then maybe the call, then maybe clothfix_post. Stack arguments are
@@ -827,7 +847,9 @@ static int patch_bytes(uint8_t *at, const void *bytes, size_t n) {
     g_npatch++;
     return 1;
 }
-static void undo_patches(void) { while (g_npatch > 0) { g_npatch--; write_code(g_patch[g_npatch].at, g_patch[g_npatch].orig, g_patch[g_npatch].n); } }
+static void undo_patches(void) {
+    while (g_npatch > 0) { g_npatch--; write_code(g_patch[g_npatch].at, g_patch[g_npatch].orig, g_patch[g_npatch].n); }
+}
 
 // Executable memory for the call stubs, within rel32 reach below the game's module.
 static uint8_t *alloc_stubs(uint8_t *mod) {
@@ -941,7 +963,7 @@ static int install(void) {
     uint8_t *skip = SCAN(PAT_SKIPA), *skin = SCAN(PAT_SKIN), *norm = SCAN(PAT_NORMALS);
     find_owner_offsets(text, size);
     logf_("patterns: %s", g_patlog);
-    if (!skip) logf_("world cloth skip site not found: world cloth is not smoothed");
+    if (!skip) logf_("world cloth skip site not found: world cloth is not smoothed, wagon covers can clip");
     if (!skin) logf_("skinning call not found: clothes of people can't be smoothed and run at the game's rate");
     if (!norm) logf_("normals function not found: light on clothes can flicker");
     g_normFn = (NormFn)norm;
@@ -1028,6 +1050,7 @@ static void log_stats(double secs) {
           g_enabled ? "ON" : "OFF", jobs / secs, (jobs - held) / secs, TAKE(heldWorld), TAKE(heldChar), TAKE(corrHeld));
     logf_("   plain blend: %ld on held frames, %ld on the game's own skips (of %ld), frozen verts %ld, gun strap ends found %ld",
           TAKE(blended), TAKE(skipsBlended), TAKE(gameSkips), TAKE(frozen), (long)g_strapEnds);
+    logf_("   wagon covers: %.1f extra simulations/s", TAKE(coverSims) / secs);
     logf_("   body display: steps %ld, shown frames %ld, restored %ld, normals rebuilt %ld; plain holds %ld, no body data %ld, aborted (>2 m) %ld, changed by the game %ld",
           TAKE(bdSteps), TAKE(bdShown), TAKE(bdRestored), TAKE(normals), TAKE(bdPlain), TAKE(bdNoData), TAKE(bdAbort), TAKE(bdChanged));
 #ifdef CLOTHFIX_DEV

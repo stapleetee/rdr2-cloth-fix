@@ -40,7 +40,7 @@ Delete `ClothFix.asi`, `ClothFix.ini` and `ClothFix.log` from the game folder.
 | SmoothWorldCloth | 1 | Blend world cloth (gun straps, gear, tents) on the frames where the game skips its simulation |
 | BlendLead | 0.5 | Horse manes and world cloth only: 0 = one step behind, 1 = predicts ahead. Clothes always blend one step behind |
 | HoldCorrection | 1 | Run the game's per-frame cloth correction only with physics steps (prevents jitter) |
-| HoldOther | 0 | World cloth (tents, flags, gun straps, gear): 0 = game's own rate; 1 = all held to RefHz; 2 = all but static cloth held. Horse manes are character cloth and always get the fix |
+| HoldOther | 0 | World cloth (tents, flags, gun straps, gear): 0 = game's own rate, wagon covers on every frame; 1 = all held to RefHz; 2 = all but static cloth held. Horse manes are character cloth and always get the fix |
 | ToggleKey | 119 (F8) | In-game toggle key, 0 = none |
 | ToggleModifier | none | Optional key held with ToggleKey: none, alt, ctrl or shift |
 | LogStats | 0 (1 in the beta INI) | Write statistics to the log every 10 s |
@@ -58,10 +58,12 @@ slow motion starts. Each piece's owner (player, NPC, horse, other animal) is rea
 animal cloth get a plain blend of the last two shapes instead, which does not shimmer.
 World cloth (gun straps, gear, tents, flags) keeps the game's own rate, which is already only
 every few frames; on the frames in between the mod blends it. The ends of a gun strap, which the game attaches
-to the weapon on every frame, are left exactly where the game puts them. Slow motion (Dead Eye etc.) is
-left to the game. The game code locations are found by byte patterns that must match exactly once. If one of the seven
-required ones is missing or ambiguous, the log says `not installed` and the game runs unmodified. The optional ones
-(strap smoothing, body display, normals, owner lookup) only switch off their own part, which the log also says.
+to the weapon on every frame, are left exactly where the game puts them. Wagon covers are simulated on every frame
+instead, so they keep up with the wagon's wobbling hoops and do not clip through the wood.
+Slow motion (Dead Eye etc.) is left to the game.
+The game code locations are found by byte patterns that must match exactly once. If one of the seven required ones is
+missing or ambiguous, the log says `not installed` and the game runs unmodified. The optional ones (strap smoothing and
+wagon covers, body display, normals, owner lookup) only switch off their own part, which the log also says.
 
 ## Building
 Release: `x86_64-w64-mingw32-gcc -O2 -shared -s -static-libgcc -o ClothFix.asi src/clothfix.c -lversion`, ship it with `src/ClothFix.ini`.
