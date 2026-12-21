@@ -35,15 +35,15 @@ Delete `ClothFix.asi`, `ClothFix.ini` and `ClothFix.log` from the game folder.
 |---|---|---|
 | Enabled | 1 | Fix on at startup |
 | RefHz | 30 | Cloth physics steps per second (30 = the game's look at 30 FPS) |
-| Interpolation | 1 | Blend smoothly between physics steps |
-| InterpolateCharacter | 1 | Blend character cloth (clothes, horse manes) between physics steps |
+| Interpolation | 1 | Blend smoothly between physics steps. 0 = cloth moves in RefHz steps |
+| InterpolateCharacter | 1 | Blend character cloth (clothes, horse manes). With 0, clothes still follow the body on every frame, only their swing moves in steps |
 | SmoothWorldCloth | 1 | Blend world cloth (gun straps, gear, tents) on the frames where the game skips its simulation |
-| BlendLead | 0.5 | 0 = one step behind, 1 = predicts ahead |
+| BlendLead | 0.5 | Horse manes and world cloth only: 0 = one step behind, 1 = predicts ahead. Clothes always blend one step behind |
 | HoldCorrection | 1 | Run the game's per-frame cloth correction only with physics steps (prevents jitter) |
 | HoldOther | 0 | World cloth (tents, flags, gun straps, gear): 0 = game's own rate; 1 = all held to RefHz; 2 = all but static cloth held. Horse manes are character cloth and always get the fix |
 | ToggleKey | 119 (F8) | In-game toggle key, 0 = none |
 | ToggleModifier | none | Optional key held with ToggleKey: none, alt, ctrl or shift |
-| LogStats | 0 | Write statistics to the log every 10 s |
+| LogStats | 0 (1 in the beta INI) | Write statistics to the log every 10 s |
 
 ## How it works
 The game simulates every cloth piece once per rendered frame with a fixed step, so at 120 FPS
@@ -52,22 +52,22 @@ simulate only 30 times per second. On the frames in between, the game's cloth jo
 (so the two render copies stay in sync), but the simulation and its per-frame correction are skipped.
 Clothes of people (coats, bandanas, dresses) are drawn every frame as the body's current pose plus the cloth's
 offset from the body, blended between the last two physics steps, so they follow the body smoothly and never
-clip in steps. The physics state itself is never changed: the shown shape is written only for the game's render
-copy, the light normals are rebuilt from it with the game's own function, and the real state is put back before the
-next step. Each piece's owner (player, NPC, horse, other animal) is read from the game; horse manes and other
+clip in steps. The light normals are rebuilt from the shown shape with the game's own function. Physics never works
+with the shown shape: the real state is put back before the game's next cloth job, also when the fix is turned off or
+slow motion starts. Each piece's owner (player, NPC, horse, other animal) is read from the game; horse manes and other
 animal cloth get a plain blend of the last two shapes instead, which does not shimmer.
 World cloth (gun straps, gear, tents, flags) keeps the game's own rate, which is already only
 every few frames; on the frames in between the mod blends it. The ends of a gun strap, which the game attaches
 to the weapon on every frame, are left exactly where the game puts them. Slow motion (Dead Eye etc.) is
-left to the game. All game code locations are found by byte patterns that must each match exactly once; if one is
-missing or ambiguous, the log says `not installed` and the game runs unmodified.
+left to the game. The game code locations are found by byte patterns that must match exactly once. If one of the seven
+required ones is missing or ambiguous, the log says `not installed` and the game runs unmodified. The optional ones
+(strap smoothing, body display, normals, owner lookup) only switch off their own part, which the log also says.
 
 ## Building
 Release: `x86_64-w64-mingw32-gcc -O2 -shared -s -static-libgcc -o ClothFix.asi src/clothfix.c -lversion`, ship it with `src/ClothFix.ini`.
 
-Test build (extra keys F7 coat trace, F9 normals fix on/off, F10 riding mode, F12 blend progress mode, per-piece
-statistics in the log): add `-DCLOTHFIX_DEV`. Hot-load plugin for DiagLoader (experimental builds only): add `-DCLOTHFIX_DEV -DCLOTHFIX_HOT
--Itools/diagloader`, output `ClothFixHot.dll`.
+Test build (per-piece statistics in the log): add `-DCLOTHFIX_DEV`. Hot-load plugin for DiagLoader (test builds only):
+add `-DCLOTHFIX_DEV -DCLOTHFIX_HOT -Itools/diagloader`, output `ClothFixHot.dll`.
 
 `tools/` has the developer tools (GfxDiag diagnostics, DiagLoader hot-load), see `tools/README.md`. Changes: CHANGELOG.md.
 

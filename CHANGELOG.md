@@ -2,7 +2,20 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
-## 1.6-beta1 (2026-12-21, in testing)
+## 1.6-beta2 (2026-12-22, in testing)
+- Fix: after Dead Eye, F8 off and on, or cloth that was out of use for a moment, horse manes and straps no longer
+  blend in their old shape for one physics step.
+- Fix: turning the fix off (F8) or entering slow motion hands the game the real physics state instead of the shown
+  shape, so the cloth no longer gets a small jolt.
+- Fix: `Interpolation` and `InterpolateCharacter` work for people's clothes again. `BlendLead` is documented as what
+  it is: for horse manes and world cloth.
+- Fix: all 2048 blend buffers can be used (only 575 were reachable), for busy towns.
+- If game code is missing (other game versions), clothes that can't be smoothed run at the game's rate instead of in
+  visible steps, and a failed install undoes its patches.
+- Cleanup: about 400 lines of unused modes, probes and test keys removed. `-DCLOTHFIX_DEV` now only adds per-piece
+  statistics. The render copy hook is gone. With default settings the cloth motion is the same as in beta1.
+
+## 1.6-beta1 (2026-12-21)
 - Gun straps: the game re-attaches a strap's ends to the weapon on every frame, also on frames where it skips the
   strap simulation. Those points are now left exactly where the game puts them (they were blended like loose
   cloth, which pulled the ends off the gun); the rest of the strap is still smoothed.
@@ -17,10 +30,8 @@ Test builds (0.x) were made in an interactive session with in-game testing after
   short or overshot when the step interval changed, so the cloth jumped at the step.
 - Normals are rebuilt from the shown cloth with the game's own function, so lighting no longer pops at each
   30 Hz step (winter coat shimmer against the leg).
-- Test builds (`-DCLOTHFIX_DEV`): F7 coat trace, F9 normals fix, F10 riding mode, F12 blend progress. None of these
-  keys exist in normal builds.
 
-## 1.5-beta2 (2026-12-16, in testing)
+## 1.5-beta2 (2026-12-16)
 - Pin follow: cloth parts pinned to the body (collars, bandanas, coat shoulders) follow the body every frame and only
   the free swing runs at 30 Hz, so bandanas no longer clip into the face. The pinned vertices are read from the game's
   cloth data (new `PinFollow`, default 1). Horse manes, whose pins lie on a line, keep the 1.4 blending (`PinLineShape`).
