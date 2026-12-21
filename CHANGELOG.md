@@ -2,7 +2,7 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
-## 1.6-beta4 (2026-12-22, in testing)
+## 1.6-beta4 (2026-12-22, prerelease, not fully tested yet)
 - Cleanup of the wagon cover code and its comments, INI and README; cloth motion is the same as in beta3. Whether a
   cover gets its extra simulations is now decided per piece instead of by a flag shared by all cloth.
 
