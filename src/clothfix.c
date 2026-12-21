@@ -43,7 +43,7 @@ static HANDLE g_thr;
 #define CF_EXPORT __declspec(dllexport)
 #endif
 
-#define CF_VER "1.5-beta2"
+#define CF_VER "1.5-dev17n"
 #define CF_TESTED "1.0.1491.50"
 #define INST_N 1024
 #define MAX_CLOTHS 4   // cloth arrays tracked per instance
@@ -51,8 +51,10 @@ static HANDLE g_thr;
 // physics step; simQpc / prevSim: times of its last two real simulations; credit: physics steps owed;
 // pk: path seen (1 = A world cloth, 2 = B character cloth); ty: game cloth type; mob/hasP/p0: has it moved.
 static struct { void *key; int64_t slot; int64_t lastSim; int64_t simQpc; int64_t prevSim; float credit; int pk; int ty; int mob; int hasP; float p0[3]; void *cloths[MAX_CLOTHS]; int ncnt[MAX_CLOTHS]; int ncl; int norec;
+    void *owner; int okind; uint32_t omodel, ospecies; int64_t otime; int gr; uint8_t *oent; int mounted;   // owner ped and its kind (OW_*), gr: ran at the game rate
+   
 #ifdef CLOTHFIX_DEV
-    volatile LONG calls, sims, held; float pc[3];
+    volatile LONG calls, sims, held; float pc[3]; volatile LONG onew; int nbone; int bones[8];
 #endif
 } g_inst[INST_N];
 static float g_ref = 30.0f;
@@ -84,8 +86,11 @@ static int g_interpOn = 1, g_interpA = 1, g_interpB = 1, g_pinFollow = 1;
 static volatile LONG g_skinCalls = 0;   // A: world cloth (straps, gear, tents), B: character cloth (clothes, manes)
 
 typedef struct { void *cloth; int n; float *pold, *pnew, *pw, *kv, *kd; int valid; uint64_t used;
-                 float *pre; uint8_t *pin; int pinObs, npin; float *off; int *nearv; int nearN, fm; float *dv; float shape; int shapeN;
-                 int gpin; } ClothBuf;   // gpin: pin count read from the game (-1 = not yet, pins inferred)
+                 float *pre; uint8_t *pin; int pinObs, npin; float *off; int *nearv; int nearN, fm; float *dv; float shape; int shapeN; int *knn; int nearK;
+                 int gpin; int okind;
+                 // probe1: skinning call args seen last time, per-frame body-target motion, arg changes
+                 float *sim, *bo, *bn, *tg, *last, *last2; int lastOk2; float R[9]; int bdHave, tgFresh, disp, lastOk; double mStep, mHeld; int nStep, nHeld;
+                 uint64_t sk[8]; void *skOwnM; float *skPrev; int skN, skHave; volatile LONG skCalls, skHeld, skChg, skChgMask, skMotN; float skMotSum, skMotMax; } ClothBuf;   // gpin: pin count read from the game (-1 = not yet, pins inferred)
 // Follow mode (fm, character cloth with pinned vertices): each free vertex is shown relative to its nearest
 // pinned vertex, so the whole cloth moves with the body every frame and only its swing runs at RefHz.
 // off[i]: offset vector currently added to vertex i.
@@ -98,8 +103,9 @@ static ClothBuf g_cb[CB_N];
 static SRWLOCK g_cbLock = SRWLOCK_INIT;
 // Per-job context (thread local while the game's job runs). alpha: blend progress for held frames;
 // alpha2: progress since the piece's last REAL simulation (frames where the game skips world cloth).
-typedef struct { int idx; int hold; float alpha; float alpha2; int path; int called; int pinOnly; } JobCtx;
+typedef struct { int idx; int hold; float alpha; float alpha2; int path; int called; int pinOnly; int rendSeen; } JobCtx;
 
+static volatile LONG g_rdCalls = 0, g_rdDest = 0, g_rdMatch = 0, g_rdNoCtx = 0, g_corrBefore = 0, g_corrAfter = 0, g_corrNoCtx = 0;
 static int inst_find(void *inst) {
     uint64_t h = ((uintptr_t)inst >> 4) * 0x9E3779B97F4A7C15ull;
     for (int k = 0; k < 32; k++) { int i = (int)((h >> 54) + k) & (INST_N - 1); if (g_inst[i].key == inst) return i; }
@@ -114,27 +120,91 @@ static ClothBuf *cb_get(void *cloth, int create) {
         if (c->cloth == cloth) r = c;
         else if ((!c->cloth || now - c->used > 10000) && !freeSlot) freeSlot = c;   // empty, or unused for 10 s
     }
-    if (!r && create && freeSlot) { r = freeSlot; r->cloth = cloth; r->n = 0; r->valid = 0; }   // old arrays are freed on resize
+    if (!r && create && freeSlot) { r = freeSlot; r->cloth = cloth; r->n = 0; r->valid = 0; r->skHave = 0; }   // old arrays are freed on resize
     if (r) r->used = now;
     ReleaseSRWLockExclusive(&g_cbLock);
     return r;
+}
+// ---- exp15: owner of each character cloth piece (deterministic, read from the game) ----
+// Path B instance [inst+0x1c0] = owner ped. The game's own cloth callbacks read it as a ped (0x6d6860: model hash
+// [[ped+0x20]+0x60] compared with player_zero; ped component table indexed by [ped+0x9c]). The checks below copy
+// the game's natives: IS_PED_HUMAN (0xfda3d8: table slot 0 empty), IS_PED_A_PLAYER (0xcc8cec: slot 0xf0 set),
+// _IS_THIS_MODEL_A_HORSE (0xfde614: archetype type [+0xa3]&7 == 6 (ped) and species [+0x300] == "species_horse").
+// Every offset is read from the game code by pattern at install; if one is missing, owners stay "unknown".
+enum { OW_UNKNOWN = 0, OW_PLAYER, OW_HUMAN, OW_HORSE, OW_ANIMAL, OW_NONE };
+static const char *const OW_NAME[] __attribute__((unused)) = { "unknown", "player", "human", "horse", "animal", "none" };
+static int g_ownOk = 0, g_ownerRule = 1;            // ownerRule (F9): cloth on horses/animals gets the mane handling
+static int g_offOwner = 0x1c0, g_offArch = 0x20, g_offHash = 0x60, g_offPedIdx = 0x9c, g_pedEnt = 0x148, g_slotPlayer = -1;
+static int g_offMiType = 0xa3, g_miMask = 7, g_miPed = 6, g_offSpecies = 0x300;
+static uint32_t g_idxMask = 0x1ffff, g_horseSpecies = 0, g_playerZero = 0;
+static int32_t *g_pedBase = NULL; static uint8_t **g_pedTab = NULL; static uint32_t *g_pzGlobal = NULL;
+static int readable(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p;
+    if (a < 0x10000 || a > 0x7FFFFFFEFFFFull) return 0;
+    while (n > 0) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)a, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+            || !(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return 0;
+        uintptr_t end = (uintptr_t)mi.BaseAddress + mi.RegionSize;
+        if (a + n <= end) return 1;
+        n -= end - a; a = end;
+    }
+    return 1;
+}
+static uint8_t *g_lastEnt;
+static int owner_kind(void *ped, uint32_t *model, uint32_t *species) {
+    *model = 0; *species = 0; g_lastEnt = NULL;
+    if (!ped) return OW_NONE;
+    if (!g_ownOk || ((uintptr_t)ped & 7) || !readable(ped, (size_t)(g_offPedIdx > g_offArch ? g_offPedIdx : g_offArch) + 8)) return OW_UNKNOWN;
+    uint8_t *arch = *(uint8_t **)((uint8_t *)ped + g_offArch);
+    int top = g_offSpecies > g_offHash ? g_offSpecies : g_offHash; if (g_offMiType > top) top = g_offMiType;
+    if (!arch || ((uintptr_t)arch & 7) || !readable(arch, (size_t)top + 4)) return OW_UNKNOWN;
+    *model = *(uint32_t *)(arch + g_offHash);
+    if ((arch[g_offMiType] & g_miMask) != g_miPed) return OW_UNKNOWN;   // owner is not a ped
+    *species = *(uint32_t *)(arch + g_offSpecies);
+    if (*species == g_horseSpecies) return OW_HORSE;
+    uint8_t *tab = *g_pedTab;
+    uint32_t id = (*(uint32_t *)((uint8_t *)ped + g_offPedIdx) & g_idxMask) - (uint32_t)*g_pedBase;
+    if (!tab || id > g_idxMask) return OW_UNKNOWN;
+    uint8_t *e = tab + (size_t)id * (size_t)g_pedEnt;
+    if (!readable(e, (size_t)g_pedEnt)) return OW_UNKNOWN;
+    g_lastEnt = e;
+    if (*(void **)e != NULL) return OW_ANIMAL;   // IS_PED_HUMAN is false
+    return (g_slotPlayer >= 0 && *(void **)(e + g_slotPlayer) != NULL) ? OW_PLAYER : OW_HUMAN;
+}
+// dev15: is the owner riding? Same test as IS_PED_ON_MOUNT (0xcc857c): ped table entry +0x128 = mount component
+// (low bit is a flag), its [+0x10] bit 4 set = mounted. Entry address comes from owner_kind's checked lookup.
+static int g_mountMode = 0;   // F10: 0 = same as on foot, 1 = game rate while riding, 2 = keep the per-frame correction while riding
+static int ped_mounted(const uint8_t *e) {
+    if (!e) return 0;
+    uintptr_t m = *(const uintptr_t *)(e + 0x128) & ~(uintptr_t)1;
+    if (!m || (m & 7)) return 0;
+    return (*(const uint32_t *)(m + 0x10) >> 4) & 1;
 }
 static float g_lineShape = 0.3f;   // INI PinLineShape: pieces with more line-like pins (manes) get no pin handling
 // Pinned vertices get no blend offset, except on line-like pieces (manes): there everything is blended as in 1.4.
 // Mane-like piece: pins roughly on a line AND some of the game's pins actually move (partial pins; mane 55 game
 // pins, 52 really fixed). Flat-pinned coats have line-like pins too, but all their game pins hold.
-static int is_mane(const ClothBuf *c) { return c->shape < g_lineShape && c->gpin > c->npin; }
+static int g_lineMode = 0;
+static int g_rotMode = 1;
+static int g_corrFollow = 0;   // dev11 test (F9): follow-mode pieces keep the game's per-frame body correction on held frames   // dev10 test (F9): 0 = one rotation from all pins, 1 = none (translation only), 2 = local (8 nearest pins)   // dev9 test (F9): 0 = line-like pieces use pin follow with a swing-only rotation, 1 = plain blend (mane rule)
+static int is_mane(const ClothBuf *c) { if (g_ownerRule && g_ownOk) return c->okind == OW_HORSE || c->okind == OW_ANIMAL; return g_lineMode == 1 && c->shape < g_lineShape; }
+// dev14: body display for character cloth except on horses/animals (those keep the mane handling, owner rule)
+static int inst_animal(int idx) { return g_ownerRule && g_ownOk && (g_inst[idx].okind == OW_HORSE || g_inst[idx].okind == OW_ANIMAL); }
+static int g_maneGame = 0;
 static int is_pin(const ClothBuf *c, int i) { return c->pinObs > 0 && c->pin[i] && !is_mane(c); }
 // (Re)allocate a buffer's arrays for n vertices. Returns 0 on failure.
 static int cb_ensure(ClothBuf *c, int n) {
     if (c->n == n && c->pold) return 1;
-    free(c->pold); free(c->pnew); free(c->pw); free(c->kv); free(c->kd); free(c->pre); free(c->pin); free(c->off); free(c->nearv); free(c->dv);
+    free(c->pold); free(c->pnew); free(c->pw); free(c->kv); free(c->kd); free(c->pre); free(c->pin); free(c->off); free(c->nearv); free(c->dv); free(c->knn); c->knn = NULL; c->nearK = 0;
+    free(c->sim); free(c->bo); free(c->bn); free(c->tg); free(c->last); free(c->last2); c->last = malloc((size_t)n * 16); c->last2 = malloc((size_t)n * 16); c->lastOk = 0; c->lastOk2 = 0; c->sim = malloc((size_t)n * 16); c->bo = malloc((size_t)n * 16); c->bn = malloc((size_t)n * 16); c->tg = malloc((size_t)n * 16);
+    c->bdHave = 0; c->tgFresh = 0; c->disp = 0;
     c->gpin = -1;
     c->off = calloc((size_t)n, 16); c->dv = calloc((size_t)n, 16); c->nearv = malloc((size_t)n * sizeof(int)); c->nearN = -1; c->fm = 0; c->shape = 1; c->shapeN = -1;
     c->pold = malloc((size_t)n * 16); c->pnew = malloc((size_t)n * 16); c->pw = malloc((size_t)n * 16);
     c->kv = malloc((size_t)n * 4); c->kd = malloc((size_t)n * 4); c->pre = malloc((size_t)n * 16); c->pin = malloc((size_t)n);
     c->n = n; c->valid = 0; c->pinObs = 0; c->npin = 0;
-    if (!c->pold || !c->pnew || !c->pw || !c->kv || !c->kd || !c->pre || !c->pin || !c->off || !c->nearv || !c->dv) { c->n = 0; return 0; }
+    if (!c->pold || !c->pnew || !c->pw || !c->kv || !c->kd || !c->pre || !c->pin || !c->off || !c->nearv || !c->dv || !c->sim || !c->bo || !c->bn || !c->tg || !c->last) { c->n = 0; return 0; }
     memset(c->pin, 1, (size_t)n); memset(c->kv, 0, (size_t)n * 4); memset(c->kd, 0, (size_t)n * 4);
     return 1;
 }
@@ -181,7 +251,44 @@ static void unblend(ClothBuf *c, float *pos) {   // remove all offsets before ph
 }
 // Best rotation R (row-major 3x3) taking the pinned vertices of 'from' onto those of 'to' (Horn's quaternion
 // method, power iteration started at identity; per-frame rotations are small). Identity if degenerate.
+// Principal axis (unit) of the pinned vertices of p around their centroid; 0 if degenerate.
+static int pin_axis(const ClothBuf *c, const float *p, double *ax) {
+    double m = 0, ca[3] = {0}, C[3][3] = {{0}};
+    for (int i = 0; i < c->n; i++) if (c->pin[i]) { for (int a = 0; a < 3; a++) ca[a] += p[i * 4 + a]; m++; }
+    if (m < 2) return 0;
+    for (int a = 0; a < 3; a++) ca[a] /= m;
+    for (int i = 0; i < c->n; i++) if (c->pin[i])
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) C[a][b] += (p[i * 4 + a] - ca[a]) * (p[i * 4 + b] - ca[b]);
+    double v[3] = {1, 0.7, 0.4};
+    for (int it = 0; it < 48; it++) {
+        double r[3] = {0}, len = 0;
+        for (int a = 0; a < 3; a++) { for (int b = 0; b < 3; b++) r[a] += C[a][b] * v[b]; len += r[a] * r[a]; }
+        len = sqrt(len); if (!(len > 1e-12)) return 0;
+        for (int a = 0; a < 3; a++) v[a] = r[a] / len;
+    }
+    for (int a = 0; a < 3; a++) ax[a] = v[a];
+    return 1;
+}
+// Line-like pins (manes, some coats): the turn about the pin line can't be measured, so use only the
+// shortest rotation that takes the pin line of 'from' onto that of 'to' (no twist about the line).
+static void pin_swing(const ClothBuf *c, const float *from, const float *to, float *R) {
+    R[0] = R[4] = R[8] = 1; R[1] = R[2] = R[3] = R[5] = R[6] = R[7] = 0;
+    double u[3], v[3];
+    if (!pin_axis(c, from, u) || !pin_axis(c, to, v)) return;
+    double d = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    if (d < 0) { v[0] = -v[0]; v[1] = -v[1]; v[2] = -v[2]; d = -d; }
+    double k[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+    double h = 1.0 / (1.0 + d);   // Rodrigues for unit u -> v: R = I + [k]x + [k]x^2 / (1 + d)
+    R[0] = (float)(1 - h * (k[1] * k[1] + k[2] * k[2])); R[1] = (float)(-k[2] + h * k[0] * k[1]); R[2] = (float)(k[1] + h * k[0] * k[2]);
+    R[3] = (float)(k[2] + h * k[0] * k[1]); R[4] = (float)(1 - h * (k[0] * k[0] + k[2] * k[2])); R[5] = (float)(-k[0] + h * k[1] * k[2]);
+    R[6] = (float)(-k[1] + h * k[0] * k[2]); R[7] = (float)(k[0] + h * k[1] * k[2]); R[8] = (float)(1 - h * (k[0] * k[0] + k[1] * k[1]));
+}
+static void pin_rotation_full(const ClothBuf *c, const float *from, const float *to, float *R);
 static void pin_rotation(const ClothBuf *c, const float *from, const float *to, float *R) {
+    if (c->shapeN >= 0 && c->shape < g_lineShape) pin_swing(c, from, to, R);
+    else pin_rotation_full(c, from, to, R);
+}
+static void pin_rotation_full(const ClothBuf *c, const float *from, const float *to, float *R) {
     double ca[3] = {0}, cb[3] = {0}; int m = 0;
     for (int i = 0; i < c->n; i++) if (c->pin[i]) { for (int a = 0; a < 3; a++) { ca[a] += from[i * 4 + a]; cb[a] += to[i * 4 + a]; } m++; }
     R[0] = R[4] = R[8] = 1; R[1] = R[2] = R[3] = R[5] = R[6] = R[7] = 0;
@@ -234,11 +341,46 @@ static float pin_shape(ClothBuf *c) {
     c->shape = (float)((tr - l1) / l1);
     return c->shape;
 }
+static void horn_ids(const int *ids, int nid, const float *from, const float *to, float *R) {
+    double ca[3] = {0}, cb[3] = {0}; int m = 0;
+    for (int t = 0; t < nid; t++) { int i = ids[t]; for (int a = 0; a < 3; a++) { ca[a] += from[i * 4 + a]; cb[a] += to[i * 4 + a]; } m++; }
+    R[0] = R[4] = R[8] = 1; R[1] = R[2] = R[3] = R[5] = R[6] = R[7] = 0;
+    if (m < 3) return;
+    for (int a = 0; a < 3; a++) { ca[a] /= m; cb[a] /= m; }
+    double S[3][3] = {{0}};
+    for (int t = 0; t < nid; t++) { int i = ids[t];
+        for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) S[a][b] += (from[i * 4 + a] - ca[a]) * (to[i * 4 + b] - cb[b]); }
+    double N[4][4] = {
+        {S[0][0] + S[1][1] + S[2][2], S[1][2] - S[2][1], S[2][0] - S[0][2], S[0][1] - S[1][0]},
+        {S[1][2] - S[2][1], S[0][0] - S[1][1] - S[2][2], S[0][1] + S[1][0], S[2][0] + S[0][2]},
+        {S[2][0] - S[0][2], S[0][1] + S[1][0], -S[0][0] + S[1][1] - S[2][2], S[1][2] + S[2][1]},
+        {S[0][1] - S[1][0], S[2][0] + S[0][2], S[1][2] + S[2][1], -S[0][0] - S[1][1] + S[2][2]}};
+    double sh = 0; for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) sh += fabs(S[a][b]);
+    if (!(sh > 1e-8)) return;
+    for (int a = 0; a < 4; a++) N[a][a] += sh;   // make it positive definite so power iteration finds the largest eigenvalue
+    double q[4] = {1, 0, 0, 0};
+    for (int it = 0; it < 32; it++) {
+        double r[4] = {0}, len = 0;
+        for (int a = 0; a < 4; a++) { for (int b = 0; b < 4; b++) r[a] += N[a][b] * q[b]; len += r[a] * r[a]; }
+        len = sqrt(len); if (!(len > 0)) return;
+        for (int a = 0; a < 4; a++) q[a] = r[a] / len;
+    }
+    double w = q[0], x = q[1], y = q[2], z = q[3];
+    R[0] = (float)(w*w + x*x - y*y - z*z); R[1] = (float)(2 * (x*y - w*z));       R[2] = (float)(2 * (x*z + w*y));
+    R[3] = (float)(2 * (x*y + w*z));       R[4] = (float)(w*w - x*x + y*y - z*z); R[5] = (float)(2 * (y*z - w*x));
+    R[6] = (float)(2 * (x*z - w*y));       R[7] = (float)(2 * (y*z + w*x));       R[8] = (float)(w*w - x*x - y*y + z*z);
+}
 static void rot(const float *R, const float *v, float *o) {
     o[0] = R[0] * v[0] + R[1] * v[1] + R[2] * v[2]; o[1] = R[3] * v[0] + R[4] * v[1] + R[5] * v[2]; o[2] = R[6] * v[0] + R[7] * v[1] + R[8] * v[2];
 }
 // Follow mode, at each real step: nearest pinned vertex j of every free vertex i, and the swing to blend:
 //   dv_i = R_old->new (old_i - old_j) - (new_i - new_j)
+// Rotation used by follow mode. j < 0: whole piece (mode 0 all pins, 1 none, 2 identity here; per anchor below).
+static void frame_rotation(ClothBuf *c, int j, const float *from, const float *to, float *R) {
+    R[0] = R[4] = R[8] = 1; R[1] = R[2] = R[3] = R[5] = R[6] = R[7] = 0;
+    if (g_rotMode == 0 && j < 0) { pin_rotation(c, from, to, R); return; }
+    if (g_rotMode == 2 && j >= 0 && c->knn && c->nearK) horn_ids(c->knn + j * 8, 8, from, to, R);
+}
 static void follow_setup(ClothBuf *c) {
     int n = c->n;
     if (c->nearN != c->npin) {
@@ -252,12 +394,30 @@ static void follow_setup(ClothBuf *c) {
             c->nearv[i] = bj;
         }
         c->nearN = c->npin;
+        c->nearK = 0;
     }
-    float R[9]; pin_rotation(c, c->pold, c->pnew, R);
+    if (g_rotMode == 2 && !c->nearK) {   // 8 nearest pins of every pin (local rotation sets)
+        if (!c->knn) c->knn = malloc((size_t)c->n * 8 * sizeof(int));
+        if (c->knn) {
+            for (int j = 0; j < n; j++) if (c->pin[j]) {
+                float bd[8]; int bi[8], m = 0; const float *a = c->pnew + j * 4;
+                for (int q = 0; q < n; q++) if (c->pin[q]) {
+                    const float *b = c->pnew + q * 4; float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2], d = dx * dx + dy * dy + dz * dz;
+                    int pos = m < 8 ? m++ : 8;
+                    while (pos > 0 && bd[pos - 1] > d) { if (pos < 8) { bd[pos] = bd[pos - 1]; bi[pos] = bi[pos - 1]; } pos--; }
+                    if (pos < 8) { bd[pos] = d; bi[pos] = q; }
+                }
+                for (int t = 0; t < 8; t++) c->knn[j * 8 + t] = t < m ? bi[t] : j;
+            }
+            c->nearK = 1;
+        }
+    }
+    float R[9]; frame_rotation(c, -1, c->pold, c->pnew, R);
     for (int i = 0; i < n; i++) {
         float *d = c->dv + i * 4; d[0] = d[1] = d[2] = 0;
         if (c->pin[i]) continue;
         int j = c->nearv[i]; float v[3], r[3];
+        if (g_rotMode == 2) frame_rotation(c, j, c->pold, c->pnew, R);
         for (int a = 0; a < 3; a++) v[a] = c->pold[i * 4 + a] - c->pold[j * 4 + a];
         rot(R, v, r);
         for (int a = 0; a < 3; a++) d[a] = r[a] - (c->pnew[i * 4 + a] - c->pnew[j * 4 + a]);
@@ -267,10 +427,11 @@ static void follow_setup(ClothBuf *c) {
 //   pin_now_j + R_new->now ((new_i - new_j) + dv_i * k)
 // so the cloth moves and turns with the body every frame and only its swing is held and blended.
 static void follow_apply(ClothBuf *c, float *pos, float k) {
-    int n = c->n; float R[9]; pin_rotation(c, c->pnew, pos, R);
+    int n = c->n; float R[9]; frame_rotation(c, -1, c->pnew, pos, R);
     for (int i = 0; i < n; i++) {
         if (c->pin[i]) continue;
         int j = c->nearv[i];
+        if (g_rotMode == 2) frame_rotation(c, j, c->pnew, pos, R);
         float *p = pos + i * 4, *f = c->off + i * 4, v[3], r[3];
         for (int a = 0; a < 3; a++) v[a] = (c->pnew[i * 4 + a] - c->pnew[j * 4 + a]) + c->dv[i * 4 + a] * k;
         rot(R, v, r);
@@ -293,6 +454,76 @@ static int still_ours(ClothBuf *c, const float *pos) {
 static int usable_at(ClothBuf *c, int n, const float *pos) { return c && c->valid && c->n == n && n > 0 && pos && still_ours(c, pos); }
 
 
+// ---- exp14 "body display" (BD): the 30 Hz simulation state is never changed by us ----
+// Snapshot: at each real step, every vertex's offset from its own body target in the owner's model frame:
+//   m_i = R * pos_i - tg_i   (tg = the game's skinning output for this step, R = owner 3x3, rows as in 2.0)
+// Compose, every frame: shown_i = (tg_now_i + m_old_i + (m_new_i - m_old_i) * alpha) rotated back by R_now.
+// Present: the shown positions are written only for the game's render copy (0x29f92b8 copies the positions
+// to [obj+0xa0] after the simulation call) and the simulation state is put back right after it.
+// Held frames get fresh body targets from the game's own simulation call run with the physics core skipped;
+// everything that call changes is undone. Pins have m = 0, so no pin, rotation or mane rules are needed.
+static volatile LONG g_bd = 1, g_late = 1;   // g_late (F10): restore the simulation state at the next job start instead of right after the render copy
+static volatile LONG g_lateSkip = 0;
+// F12: blend progress from the scheduler's step credit (exact phase to the next physics step) instead of
+// "time since the last step / length of the last interval". At ~100 fps steps come every 3 or 4 frames, and
+// the old formula stopped short or overshot whenever the interval changed, so the cloth jumped at the step.
+static volatile LONG g_alphaCredit = 1;
+static volatile LONG g_bdSteps = 0, g_bdFrames = 0, g_bdPlain = 0, g_bdAbort = 0, g_bdRestore = 0, g_bdNoSkin = 0;
+// dev16d trace (F7): the next 400 shown frames of big pieces (coats): kind, blend progress, motion, direction vs last frame
+typedef struct { int64_t q; int n; char k; float a, mm, cs; } TrEnt;
+static TrEnt g_tr[400]; static volatile LONG g_trN = 400, g_trDone = 0;
+static void tr_add(ClothBuf *c, char k, float a, float mm, float cs) {
+    if (!c || c->n < 150 || g_trN >= 400) return;
+    LONG i = InterlockedIncrement(&g_trN) - 1; if (i >= 400) return;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    g_tr[i].q = q.QuadPart; g_tr[i].n = c->n; g_tr[i].k = k; g_tr[i].a = a; g_tr[i].mm = mm; g_tr[i].cs = cs;
+    if (i == 399) g_trDone = 1;
+}
+static void bd_offsets(ClothBuf *c, const float *pos) {   // new snapshot from the real step just simulated
+    float *t = c->bo; c->bo = c->bn; c->bn = t;
+    const float *R = c->R;
+    for (int i = 0; i < c->n; i++) {
+        const float *p = pos + i * 4, *g = c->tg + i * 4; float *m = c->bn + i * 4;
+        for (int a = 0; a < 3; a++) m[a] = R[a * 3] * p[0] + R[a * 3 + 1] * p[1] + R[a * 3 + 2] * p[2] - g[a];
+        m[3] = 0;
+    }
+    c->bdHave = c->bdHave >= 1 ? 2 : 1;
+}
+static void bd_compose(ClothBuf *c, float *pos, float a, int step) {   // pos holds the simulation state; c->sim gets a copy
+    memcpy(c->sim, pos, (size_t)c->n * 16);
+    const float *R = c->R;
+    for (int i = 0; i < c->n; i++) {
+        const float *g = c->tg + i * 4, *mn = c->bn + i * 4, *mo = c->bdHave >= 2 ? c->bo + i * 4 : mn;
+        float v[3], *p = pos + i * 4;
+        for (int k = 0; k < 3; k++) v[k] = g[k] + mo[k] + (mn[k] - mo[k]) * a;
+        float x = v[0] * R[0] + v[1] * R[3] + v[2] * R[6], y = v[0] * R[1] + v[1] * R[4] + v[2] * R[7], z = v[0] * R[2] + v[1] * R[5] + v[2] * R[8];
+        float dx = x - p[0], dy = y - p[1], dz = z - p[2];
+        if (!(dx * dx + dy * dy + dz * dz < 4.0f)) {   // > 2 m off (teleport, cut, bad data): show the simulation
+            memcpy(pos, c->sim, (size_t)c->n * 16); c->disp = 0; InterlockedIncrement(&g_bdAbort); return;
+        }
+        p[0] = x; p[1] = y; p[2] = z;
+    }
+    c->disp = 1; InterlockedIncrement(&g_bdFrames);
+    float trmm = -1, trcs = 2;
+    if (c->lastOk) {   // how far the shown cloth moved since last frame (mean over vertices)
+        double sum = 0, dd = 0, d1 = 0, d2 = 0;
+        if (c->lastOk2) for (int i = 0; i < c->n; i++) for (int k = 0; k < 3; k++) {
+            float u = pos[i*4+k] - c->last[i*4+k], w = c->last[i*4+k] - c->last2[i*4+k]; dd += u * w; d1 += u * u; d2 += w * w; }
+        if (d1 > 0 && d2 > 0) trcs = (float)(dd / sqrt(d1 * d2));
+        for (int i = 0; i < c->n; i++) { float dx = pos[i*4] - c->last[i*4], dy = pos[i*4+1] - c->last[i*4+1], dz = pos[i*4+2] - c->last[i*4+2]; sum += sqrt(dx*dx + dy*dy + dz*dz); }
+        sum /= c->n; trmm = (float)(sum * 1000);
+        if (sum < 0.5) { if (step) { c->mStep += sum; c->nStep++; } else { c->mHeld += sum; c->nHeld++; } }
+    }
+    tr_add(c, step ? 'S' : 'H', a, trmm, trcs);
+    if (c->lastOk) { memcpy(c->last2, c->last, (size_t)c->n * 16); c->lastOk2 = 1; }
+    memcpy(c->last, pos, (size_t)c->n * 16); c->lastOk = 1;
+}
+static void bd_clean(ClothBuf *c, int n, float *pos) {   // take out offsets left by the dev11 mode
+    if (usable_at(c, n, pos)) unblend(c, pos);
+    if (c) c->valid = 0;
+}
+
+static void bd_late_restore(int idx);
 static char run_job(uint8_t *job, int hold) {
     void *jinst = *(void **)(job + 0x30);
     JobCtx ctx = { inst_find(jinst), hold, 0.0f, 0.0f, 0, 0, 0 };
@@ -317,6 +548,8 @@ static char run_job(uint8_t *job, int hold) {
         float a = (float)((double)(now.QuadPart - g_inst[ctx.idx].simQpc) / (double)iv);
         ctx.alpha = a < 0 ? 0 : a > 1 ? 1 : a;
     }
+    if (ctx.idx >= 0 && g_alphaCredit && !g_inst[ctx.idx].gr) { float cr = g_inst[ctx.idx].credit; ctx.alpha = cr < 0 ? 0 : cr > 1 ? 1 : cr; }
+    if (ctx.idx >= 0) bd_late_restore(ctx.idx);
     TlsSetValue(g_tls, &ctx);
     char r = ((char (*)(uint8_t *))g_jobFn)(job);
     TlsSetValue(g_tls, NULL);
@@ -345,6 +578,27 @@ int __attribute__((used)) clothfix_pre(int path) {
     int idx = ctx->idx;
     ctx->path = path;
     g_inst[idx].pk = path ? 2 : 1;
+    if (path && g_bd && !inst_animal(idx)) {
+        if (!ctx->hold) {   // real step: positions hold the simulation state (restored after last frame's render copy)
+            for (int k = 0; k < g_inst[idx].ncl; k++) bd_clean(cb_get(g_inst[idx].cloths[k], 0), g_inst[idx].ncnt[k], (float *)g_inst[idx].cloths[k]);
+            g_inst[idx].ncl = 0;
+            return 2;
+        }
+        int ok = g_inst[idx].ncl > 0;
+        for (int k = 0; k < g_inst[idx].ncl && ok; k++) {
+            ClothBuf *c = cb_get(g_inst[idx].cloths[k], 0);
+            if (!c || c->n != g_inst[idx].ncnt[k] || c->bdHave < 1) ok = 0;
+        }
+        if (!ok) { InterlockedIncrement(&g_bdPlain); InterlockedIncrement(&g_holdB); for (int k = 0; k < g_inst[idx].ncl; k++) { ClothBuf *pc = cb_get(g_inst[idx].cloths[k], 0); if (pc && pc->n == g_inst[idx].ncnt[k]) { tr_add(pc, 'P', ctx->alpha, -1, 2); pc->lastOk = pc->lastOk2 = 0; } } return 1; }   // nothing to compose yet: plain hold
+        for (int k = 0; k < g_inst[idx].ncl; k++) {
+            ClothBuf *c = cb_get(g_inst[idx].cloths[k], 0); float *pos = (float *)g_inst[idx].cloths[k];
+            bd_clean(c, c->n, pos);
+            memcpy(c->sim, pos, (size_t)c->n * 16); c->tgFresh = 0;
+        }
+        InterlockedIncrement(&g_holdB);
+        ctx->pinOnly = 1;   // the game's simulation call without the physics core: fresh body targets
+        return 2;
+    }
     if (ctx->hold && path && g_pinFollow && g_inst[idx].ncl > 0) {
         // Character cloth with pinned vertices: run the game's simulation call with the physics core skipped,
         // so the pinned vertices follow the body this frame; clothfix_post puts the free vertices back.
@@ -385,10 +639,53 @@ int __attribute__((used)) clothfix_pre(int path) {
     g_inst[idx].ncl = 0;    // re-recorded by the core step hooks during this simulation
     return 2;
 }
-void __attribute__((used)) clothfix_post(void) {
+// dev17n: the game builds the cloth's render normals inside the simulation call (0x29f8cd0, from the
+// simulation state, into [arg2+0x10], copied to [obj+0xc8] by 0x29f92b8). Body display shows other
+// positions, so on step frames the light came from the new step and on held frames from the held state:
+// a one-frame light pop at every step ("shimmer"). Rebuild the normals from the shown positions.
+typedef void (*NormFn)(void *ctrl, uint64_t a2, void *a3, uint64_t n, float *pos, float *out);
+static NormFn g_normFn = NULL;
+static volatile LONG g_bdNormals = 1, g_normDone = 0;
+static void bd_normals(void *ctrl, uint8_t *a2) {
+    if (!g_normFn || !g_bdNormals || !ctrl || !a2) return;
+    uint8_t *cc = (uint8_t *)ctrl; int lod = *(int8_t *)(cc + 0x54);
+    if (lod < 0 || lod > 3) return;
+    uint8_t *vc = *(uint8_t **)(cc + 0x20 + lod * 8); float *out = *(float **)(a2 + 0x10);
+    if (!vc || !out) return;
+    float *pos = *(float **)(vc + 0x80); int n = *(uint16_t *)(vc + 0xa0);
+    ClothBuf *c = pos ? cb_get(pos, 0) : NULL;
+    if (!c || !c->disp || c->n != n) return;
+    g_normFn(ctrl, 0, NULL, (uint64_t)n, pos, out);
+    InterlockedIncrement(&g_normDone);
+}
+static void clothfix_post_bd(JobCtx *ctx, int idx) {
+        if (ctx->pinOnly) {   // held frame: undo everything the core-less call changed, compose from fresh targets
+            ctx->pinOnly = 0;
+            for (int k = 0; k < g_inst[idx].ncl; k++) {
+                float *pos = (float *)g_inst[idx].cloths[k]; ClothBuf *c = cb_get(pos, 0);
+                if (!c || c->n != g_inst[idx].ncnt[k]) continue;
+                memcpy(pos, c->sim, (size_t)c->n * 16);
+                if (c->tgFresh) bd_compose(c, pos, ctx->alpha, 0); else { InterlockedIncrement(&g_bdNoSkin); tr_add(c, 'N', ctx->alpha, -1, 2); c->lastOk = c->lastOk2 = 0; }
+            }
+            return;
+        }
+        if (g_inst[idx].ncl == 0) { if (g_inst[idx].norec < 100) g_inst[idx].norec++; } else g_inst[idx].norec = 0;
+        for (int k = 0; k < g_inst[idx].ncl; k++) {
+            float *pos = (float *)g_inst[idx].cloths[k]; int n = g_inst[idx].ncnt[k];
+            ClothBuf *c = cb_get(pos, 1);
+            if (!c || n <= 0 || n > 16384 || !cb_ensure(c, n)) continue;
+            c->valid = 0;
+            if (!c->tgFresh) { c->bdHave = 0; InterlockedIncrement(&g_bdNoSkin); tr_add(c, 'n', ctx->alpha, -1, 2); c->lastOk = c->lastOk2 = 0; continue; }   // no body data this step
+            bd_offsets(c, pos); InterlockedIncrement(&g_bdSteps);
+            bd_compose(c, pos, ctx->alpha, 1);
+            c->tgFresh = 0;
+        }
+}
+void __attribute__((used)) clothfix_post(void *ctrl, uint8_t *a2) {
     JobCtx *ctx = TlsGetValue(g_tls);
     if (!ctx || ctx->idx < 0) return;
     int idx = ctx->idx;
+    if (ctx->path && g_bd && !inst_animal(idx)) { clothfix_post_bd(ctx, idx); bd_normals(ctrl, a2); return; }
     if (ctx->pinOnly) {   // held frame with pins following the body: free vertices back to the held state, then blend
         ctx->pinOnly = 0;
         float target = (g_interpOn && g_interpB) ? 1.0f - ctx->alpha - g_lead : 0.0f;
@@ -411,6 +708,7 @@ void __attribute__((used)) clothfix_post(void) {
         ClothBuf *c = cb_get(pos, 1);
         if (!c || n <= 0 || n > 16384 || !pos) continue;   // sanity: real cloth has a few hundred verts
         if (!cb_ensure(c, n)) continue;
+        c->okind = g_inst[idx].okind;
         if (c->valid) memcpy(c->pold, c->pnew, (size_t)n * 16); else memcpy(c->pold, pos, (size_t)n * 16);
         memcpy(c->pnew, pos, (size_t)n * 16);
         c->valid = 1;
@@ -488,7 +786,7 @@ __attribute__((naked)) void name(void) { __asm__ volatile( \
     "3: xor %%eax, %%eax\n 4: mov 0x30(%%rbp,%%rax,8), %%rbx\n mov %%rbx, 0x20(%%rsp,%%rax,8)\n inc %%eax\n cmp $16, %%eax\n jb 4b\n" \
     "mov 0xa0(%%rsp), %%rcx\n mov 0xa8(%%rsp), %%rdx\n mov 0xb0(%%rsp), %%r8\n mov 0xb8(%%rsp), %%r9\n" \
     "movups 0xc0(%%rsp), %%xmm0\n movups 0xd0(%%rsp), %%xmm1\n movups 0xe0(%%rsp), %%xmm2\n movups 0xf0(%%rsp), %%xmm3\n" \
-    "call *" #target "(%%rip)\n mov %%rax, 0x100(%%rsp)\n call clothfix_post\n mov 0x100(%%rsp), %%rax\n" \
+    "call *" #target "(%%rip)\n mov %%rax, 0x100(%%rsp)\n mov 0xa0(%%rsp), %%rcx\n mov 0xa8(%%rsp), %%rdx\n call clothfix_post\n mov 0x100(%%rsp), %%rax\n" \
     "lea -0x20(%%rbp), %%rsp\n pop %%r12\n pop %%rdi\n pop %%rsi\n pop %%rbx\n pop %%rbp\n ret\n" ::: "memory"); }
 SIM_WRAP(clothfix_simA_hook, 0, g_simA)
 SIM_WRAP(clothfix_simB_hook, 1, g_simB)
@@ -502,7 +800,17 @@ static volatile LONG g_projHeld = 0;
 uint64_t g_projA = 0, g_projB = 0;
 int __attribute__((used)) clothfix_projcheck(void) {
     JobCtx *ctx = TlsGetValue(g_tls);
+    if (!ctx || ctx->idx < 0) InterlockedIncrement(&g_corrNoCtx); else InterlockedIncrement(ctx->rendSeen ? &g_corrAfter : &g_corrBefore);
     if (!g_holdProj || !ctx || !ctx->hold) return 0;
+    if (g_mountMode == 2 && ctx->idx >= 0 && g_inst[ctx->idx].mounted) return 0;
+    if (g_corrFollow && ctx->idx >= 0 && g_inst[ctx->idx].ncl > 0) {
+        ClothBuf *fc = cb_get(g_inst[ctx->idx].cloths[0], 0);
+        if (fc && fc->fm) return 0;
+    }
+    if (g_maneGame == 1 && ctx->idx >= 0 && g_inst[ctx->idx].ncl > 0) {   // dev8 test: manes keep the per-frame correction
+        ClothBuf *mc = cb_get(g_inst[ctx->idx].cloths[0], 0);
+        if (mc && mc->shapeN >= 0 && is_mane(mc)) return 0;
+    }
     InterlockedIncrement(&g_projHeld); return 1;
 }
 #define SKIP_HOOK(name, check, target) \
@@ -515,6 +823,56 @@ __attribute__((naked)) void name(void) { __asm__ volatile( \
     "test %%eax, %%eax\n jnz 1f\n jmp *" #target "(%%rip)\n 1: ret\n" ::: "memory"); }
 SKIP_HOOK(clothfix_projA_hook, clothfix_projcheck, g_projA)
 SKIP_HOOK(clothfix_projB_hook, clothfix_projcheck, g_projB)
+
+// probe1: path B per-frame update call 0x2d2c0f0 -> 0x29f92b8(rcx = obj). After the simulation call it copies
+// the positions [[[obj+0x20]+0x20]+0x80] (NumVerts u16 at +0xa0) into [obj+0xa0] (w replaced) every frame.
+uint64_t g_rend = 0;
+void __attribute__((used)) clothfix_rendpre(uint8_t *obj) {
+    InterlockedIncrement(&g_rdCalls);
+    JobCtx *ctx = TlsGetValue(g_tls);
+    if (!ctx || ctx->idx < 0 || !obj) { InterlockedIncrement(&g_rdNoCtx); return; }
+    ctx->rendSeen = 1;
+    if (*(void **)(obj + 0xa0)) InterlockedIncrement(&g_rdDest);
+    uint8_t *p = *(uint8_t **)(obj + 0x20); if (!p) return;
+    uint8_t *v = *(uint8_t **)(p + 0x20); if (!v) return;
+    void *pos = *(void **)(v + 0x80);
+    for (int k = 0; k < g_inst[ctx->idx].ncl; k++) if (g_inst[ctx->idx].cloths[k] == pos) { InterlockedIncrement(&g_rdMatch); break; }
+}
+// After the render copy: put the simulation state back for every piece that showed composed positions.
+void __attribute__((used)) clothfix_rendpost(void) {
+    JobCtx *ctx = TlsGetValue(g_tls);
+    if (!ctx || ctx->idx < 0) return;
+    int idx = ctx->idx;
+    for (int k = 0; k < g_inst[idx].ncl; k++) {
+        float *pos = (float *)g_inst[idx].cloths[k]; ClothBuf *c = cb_get(pos, 0);
+        if (!c || !c->disp || c->n != g_inst[idx].ncnt[k] || g_late) continue;
+        memcpy(pos, c->sim, (size_t)c->n * 16); c->disp = 0; InterlockedIncrement(&g_bdRestore);
+    }
+}
+// Late mode: at the start of this piece's next job, before the game's body correction and simulation run.
+// If something else changed the shown positions in between (teleport, reset), leave them and start over.
+static void bd_late_restore(int idx) {
+    for (int k = 0; k < g_inst[idx].ncl; k++) {
+        float *pos = (float *)g_inst[idx].cloths[k]; ClothBuf *c = cb_get(pos, 0);
+        if (!c || !c->disp) continue;
+        c->disp = 0;
+        if (c->n != g_inst[idx].ncnt[k]) continue;
+        int same = 1, ix[3] = {0, c->n / 2, c->n - 1};
+        for (int j = 0; j < 3; j++) if (memcmp(pos + ix[j] * 4, c->last + ix[j] * 4, 12)) same = 0;
+        if (!same) { c->bdHave = 0; c->lastOk = 0; c->lastOk2 = 0; InterlockedIncrement(&g_lateSkip); tr_add(c, 'R', -1, -1, 2); continue; }
+        memcpy(pos, c->sim, (size_t)c->n * 16); InterlockedIncrement(&g_bdRestore);
+    }
+}
+__attribute__((naked)) void clothfix_rend_hook(void) { __asm__ volatile(
+    "push %%rbp\n mov %%rsp, %%rbp\n push %%rbx\n push %%rsi\n push %%rdi\n push %%r12\n sub $0x120, %%rsp\n"
+    "mov %%rcx, 0xa0(%%rsp)\n mov %%rdx, 0xa8(%%rsp)\n mov %%r8, 0xb0(%%rsp)\n mov %%r9, 0xb8(%%rsp)\n"
+    "movups %%xmm0, 0xc0(%%rsp)\n movups %%xmm1, 0xd0(%%rsp)\n movups %%xmm2, 0xe0(%%rsp)\n movups %%xmm3, 0xf0(%%rsp)\n"
+    "call clothfix_rendpre\n"
+    "xor %%eax, %%eax\n 4: mov 0x30(%%rbp,%%rax,8), %%rbx\n mov %%rbx, 0x20(%%rsp,%%rax,8)\n inc %%eax\n cmp $16, %%eax\n jb 4b\n"
+    "mov 0xa0(%%rsp), %%rcx\n mov 0xa8(%%rsp), %%rdx\n mov 0xb0(%%rsp), %%r8\n mov 0xb8(%%rsp), %%r9\n"
+    "movups 0xc0(%%rsp), %%xmm0\n movups 0xd0(%%rsp), %%xmm1\n movups 0xe0(%%rsp), %%xmm2\n movups 0xf0(%%rsp), %%xmm3\n"
+    "call *g_rend(%%rip)\n mov %%rax, 0x100(%%rsp)\n call clothfix_rendpost\n mov 0x100(%%rsp), %%rax\n"
+    "lea -0x20(%%rbp), %%rsp\n pop %%r12\n pop %%rdi\n pop %%rsi\n pop %%rbx\n pop %%rbp\n ret\n" ::: "memory"); }
 
 // Core step call: record rdx (cloth), then continue to the game's function.
 #define CORE_HOOK(name, target) \
@@ -571,11 +929,45 @@ __attribute__((naked)) void clothfix_coreB_hook(void) { __asm__ volatile(
 // +0x80 positions, +0xa0 u16 NumVerts, +0xa2 u16 NumPinVerts (pins = the first NumPinVerts verts).
 typedef void (*SkinFn)(void *, uint64_t, void *, uint64_t, void *, void *, uint64_t, void *, void *);
 static SkinFn g_skinFn;
+// probe1 (read only): are the skinning call's inputs the same pointers every frame (so we could call the pure
+// skinning function 0x29f9040 ourselves between steps), and does its output move every frame?
+static void probe_skin(JobCtx *ctx, void *ctrl, uint64_t a2, void *mats, uint64_t nv, void *orig, void *bind, uint64_t a7, void *out, void *owner) {
+    uint8_t *cc = (uint8_t *)ctrl; int lod = *(int8_t *)(cc + 0x54);
+    if (lod < 0 || lod > 3) return;
+    uint8_t *vc = *(uint8_t **)(cc + 0x20 + lod * 8);
+    if (!vc) return;
+    float *pos = *(float **)(vc + 0x80); int n = *(uint16_t *)(vc + 0xa0);
+    if (!pos || n <= 0 || n > 16384 || n != (int)(uint32_t)nv || !out) return;
+    ClothBuf *c = cb_get(pos, 0);
+    if (!c || c->n != n) return;
+    uint64_t a[8] = { (uint64_t)ctrl, a2, (uint64_t)mats, nv, (uint64_t)orig, (uint64_t)bind, a7, (uint64_t)owner };
+    void *ownM = owner ? *(void **)((uint8_t *)owner + 8) : NULL;
+    InterlockedIncrement(&c->skCalls);
+    if (ctx->hold) InterlockedIncrement(&c->skHeld);
+    if (c->skHave) {
+        LONG m = 0;
+        for (int i = 0; i < 8; i++) if (a[i] != c->sk[i]) m |= 1 << i;
+        if (ownM != c->skOwnM) m |= 256;
+        if (m) { InterlockedIncrement(&c->skChg); InterlockedOr(&c->skChgMask, m); }
+    }
+    if (c->skN != n) { free(c->skPrev); c->skPrev = malloc((size_t)n * 16); c->skN = c->skPrev ? n : 0; c->skHave = 0; }
+    if (!c->skPrev) return;
+    const float *o = (const float *)out;
+    if (c->skHave) {
+        float mx = 0;
+        for (int i = 0; i < n; i++) { float dx = o[i*4] - c->skPrev[i*4], dy = o[i*4+1] - c->skPrev[i*4+1], dz = o[i*4+2] - c->skPrev[i*4+2]; float d = dx*dx + dy*dy + dz*dz; if (d > mx) mx = d; }
+        mx = sqrtf(mx);
+        c->skMotSum += mx; c->skMotN++; if (mx > c->skMotMax) c->skMotMax = mx;
+    }
+    memcpy(c->skPrev, out, (size_t)n * 16);
+    memcpy(c->sk, a, sizeof a); c->skOwnM = ownM; c->skHave = 1;
+}
 static int g_gamePins = 1;
 static void clothfix_skin(void *ctrl, uint64_t a2, void *mats, uint64_t nv, void *orig, void *bind, uint64_t a7, void *out, void *owner) {
     g_skinFn(ctrl, a2, mats, nv, orig, bind, a7, out, owner);
     JobCtx *ctx = TlsGetValue(g_tls);
     if (!ctx || ctx->idx < 0 || !g_gamePins || !ctrl) return;
+    probe_skin(ctx, ctrl, a2, mats, nv, orig, bind, a7, out, owner);
     uint8_t *cc = (uint8_t *)ctrl; int lod = *(int8_t *)(cc + 0x54);
     if (lod < 0 || lod > 3) return;
     uint8_t *vc = *(uint8_t **)(cc + 0x20 + lod * 8);
@@ -587,6 +979,14 @@ static void clothfix_skin(void *ctrl, uint64_t a2, void *mats, uint64_t nv, void
     // Game pins, still ANDed with "never moved by the physics core" (corepost): a few of the game's pins are
     // only partly pinned (the mane has 55 game pins, 3 of them move), and treating those as fixed made it shimmer.
     if (c->gpin != np) { c->gpin = np; for (int i = 0; i < n; i++) c->pin[i] = i < np; c->npin = np; c->nearN = -1; if (c->pinObs < 10) c->pinObs = 10; }
+    if (g_bd && ctx->path && out && owner && ctx->idx >= 0 && !inst_animal(ctx->idx)) {   // exp14: body targets of this call (model space) and the owner rotation
+        const float *M = *(const float **)((uint8_t *)owner + 8);
+        if (M) {
+            memcpy(c->tg, out, (size_t)n * 16);
+            for (int a = 0; a < 3; a++) { c->R[a] = M[a]; c->R[3 + a] = M[4 + a]; c->R[6 + a] = M[8 + a]; }
+            c->tgFresh = 1;
+        }
+    }
     InterlockedIncrement(&g_skinCalls);
 }
 
@@ -624,6 +1024,31 @@ float __attribute__((used)) clothfix_scale(float base, uint8_t *job) {
     // (gun straps and other gear), 2 = character cloth (clothes, horse manes). The game reads the matrix at [inst+0x160] only for types 1, 8
     // and 32, so only those are read here; a type-1 piece that moves more than 1 m counts as moving.
     g_inst[idx].ty = *(int *)((uint8_t *)inst + 0x204);
+    if ((g_inst[idx].ty & ~0x10) == 2) {   // character cloth: owner ped (re-checked every 2 s, the address may be reused)
+        void *ow = *(void **)((uint8_t *)inst + g_offOwner);
+        if (ow != g_inst[idx].owner || !g_inst[idx].otime || t - g_inst[idx].otime > 2 * g_qpf) {
+            uint32_t mdl, sp; int k = owner_kind(ow, &mdl, &sp);
+            int changed = ow != g_inst[idx].owner || k != g_inst[idx].okind || mdl != g_inst[idx].omodel || !g_inst[idx].otime;
+            g_inst[idx].oent = (k == OW_PLAYER || k == OW_HUMAN) ? g_lastEnt : NULL;
+            g_inst[idx].owner = ow; g_inst[idx].okind = k; g_inst[idx].omodel = mdl; g_inst[idx].ospecies = sp; g_inst[idx].otime = t;
+#ifdef CLOTHFIX_DEV
+            if (changed) {   // bone list of the cloth controller ([[[inst+0x198]+0x48]+0x20]), raw values, for later
+                g_inst[idx].nbone = 0;
+                uint8_t *x = *(uint8_t **)((uint8_t *)inst + 0x198), *ob, *ct, *sh;
+                if (x && readable(x + 0x48, 8) && (ob = *(uint8_t **)(x + 0x48)) && readable(ob + 0x20, 8) && (ct = *(uint8_t **)(ob + 0x20)) && readable(ct, 0x110)) {
+                    sh = *(uint8_t **)(ct + 0xf0); if (!sh || !readable(sh, 0x110)) sh = ct;
+                    int nb = *(uint16_t *)(sh + 0x108); int *ids = *(int **)(ct + 0x100);
+                    g_inst[idx].nbone = nb;
+                    for (int b = 0; b < 8; b++) g_inst[idx].bones[b] = (b < nb && ids && readable(ids + b, 4)) ? ids[b] : -1;
+                }
+                g_inst[idx].onew = 1;
+            }
+#else
+            (void)changed;
+#endif
+        }
+    }
+    g_inst[idx].mounted = (g_inst[idx].ty & ~0x10) == 2 && g_mountMode ? ped_mounted(g_inst[idx].oent) : 0;
     if (g_inst[idx].ty == 1) {
         float *m = *(float **)((uint8_t *)inst + 0x160);
         if (m) { float x = m[12], y = m[13], z = m[14];
@@ -637,10 +1062,16 @@ float __attribute__((used)) clothfix_scale(float base, uint8_t *job) {
     // World cloth (path A): HoldOther 0 = game rate, 1 = all held to RefHz, 2 = all but static type-1 cloth held.
     // A piece whose path is not known yet (pk 0) also runs at the game rate until its first simulation call.
     int gameRate = (g_inst[idx].pk != 2 && (g_holdOther == 0 || (g_holdOther == 2 && g_inst[idx].ty == 1 && !g_inst[idx].mob)))
-                   || (g_inst[idx].pk == 2 && g_inst[idx].norec >= 3);   // character cloth we can't smooth: game rate
+                   || (g_inst[idx].pk == 2 && g_inst[idx].norec >= 3);
+    if (!gameRate && g_maneGame == 2 && g_inst[idx].pk == 2 && g_inst[idx].ncl > 0) {
+        ClothBuf *mc = cb_get(g_inst[idx].cloths[0], 0);
+        if (mc && mc->shapeN >= 0 && is_mane(mc)) gameRate = 1;
+    }   // character cloth we can't smooth: game rate
 #ifdef CLOTHFIX_DEV
     if (inst == g_excl) gameRate = 1;
 #endif
+    if (g_mountMode == 1 && g_inst[idx].mounted) gameRate = 1;
+    g_inst[idx].gr = gameRate;
     if (gameRate) { g_inst[idx].slot = t; g_inst[idx].lastSim = t; g_inst[idx].credit = 1.0f; SIM_STAT(); *(void **)job = (void *)&sim_job; return base; }
     if (t - g_inst[idx].lastSim < g_qpf * 3 / 2000) { SIM_STAT(); *(void **)job = (void *)&sim_job; return base; }
     {
@@ -734,6 +1165,15 @@ static const int PAT_PROJB[] = {0xF3,0x0F,0x11,0x5C,0x24,0x20, 0xF3,0x0F,0x7F,0x
 static const int PAT_COREA[] = {0x48,0x8B,0xD1, 0x33,0xC9, 0xF3,0x0F,0x7F,0x45,0xBF, 0xE8,-1,-1,-1,-1, 0x48,0x81,0xC4,0xF0,0x00,0x00,0x00, 0x5D, 0xC3};
 // path B skinning call: mov rax,[r8+0xb0]; mov r8,r13; mov [rsp+0x20],rax; call 0x29f9040
 static const int PAT_SKIN[] = {0x49,0x8B,0x80,0xB0,0x00,0x00,0x00, 0x4D,0x8B,0xC5, 0x48,0x89,0x44,0x24,0x20, 0xE8,-1,-1,-1,-1};
+static const int PAT_REND[] = {0x8A,0x85,0x68,0x0D,0x00,0x00, 0x40,0x88,0x7C,0x24,0x28, 0x88,0x44,0x24,0x20, 0xE8,-1,-1,-1,-1, 0xF3,0x0F,0x10,0x45,0x3C};
+// exp15 owner lookup (optional). Game code, b1491.50: IS_PED_HUMAN body +0xfda3e5, IS_PED_A_PLAYER body +0xcc8cec,
+// _IS_THIS_MODEL_A_HORSE body +0xfde634, cloth callback +0x6d68cb (model hash), cloth job +0x2d2b8ea (owner field).
+static const int PAT_OWHUMAN[] = {0x48,0x85,0xC0, 0x74,-1, 0x8B,0x80,0x9C,0x00,0x00,0x00, 0x25,0xFF,0xFF,0x01,0x00, 0x2B,0x05,-1,-1,-1,-1, 0x48,0x69,0xC8,0x48,0x01,0x00,0x00, 0x48,0x8B,0x05,-1,-1,-1,-1, 0x48,0x83,0x3C,0x01,0x00, 0x0F,0x94,0xC3};
+static const int PAT_OWPLAYER[] = {0x8B,0x81,0x9C,0x00,0x00,0x00, 0x25,0xFF,0xFF,0x01,0x00, 0x2B,0x05,-1,-1,-1,-1, 0x48,0x69,0xC8,0x48,0x01,0x00,0x00, 0x48,0x8B,0x05,-1,-1,-1,-1, 0x48,0x83,0xBC,0x01,0xF0,0x00,0x00,0x00,0x00, 0x0F,0x95,0xC0, 0xC3};
+static const int PAT_OWHORSE[] = {0x8A,0x8A,0xA3,0x00,0x00,0x00, 0x80,0xE1,0x07, 0x80,0xF9,0x06, 0x75,-1, 0x81,0xBA,0x00,0x03,0x00,0x00, -1,-1,-1,-1, 0x0F,0x94,0xC0};
+static const int PAT_NORMALS[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48,0x89,0x68,0x10,0x48,0x89,0x70,0x18,0x48,0x89,0x78,0x20,0x41,0x56,0x48,0x83,0xEC,0x50,0x48,0x8B,0xBC,0x24,0x88,0x00,0x00,0x00,0x48,0x8B,0xD9};
+static const int PAT_OWMODEL[] = {0x49,0x8B,0x40,0x20, 0x48,0x85,0xC0, 0x74,0x03, 0x8B,0x40,0x60, 0x3B,0x05};
+static const int PAT_OWNER[] = {0x48,0x8B,0x05,-1,-1,-1,-1, 0x44,0x88,0x75,0x08, 0x48,0x85,0xC0, 0x74,-1, 0x48,0x8B,0x8E,0xC0,0x01,0x00,0x00, 0x48,0x8D,0x55,0x08, 0xFF,0xD0};
 static const int PAT_COREB[] = {0xB1,0x01, 0x66,0x0F,0x7F,0xA4,0x24,0xA0,0x00,0x00,0x00, 0xE8,-1,-1,-1,-1, 0x48,0x81,0xC4,0xB8,0x00,0x00,0x00, 0xC3};
 
 static int patch_bytes(uint8_t *at, const void *bytes, size_t n) {
@@ -853,6 +1293,10 @@ static int install(void) {
         !redirect_call(sb + 11, stubs + 16, (void *)&clothfix_simB_hook, &g_simB)) { logf_("patching failed"); return -1; }
     uint8_t *skn = SCAN(PAT_SKIN);
     if (!skn || !redirect_call(skn + 15, stubs + 96, (void *)&clothfix_skin, (uint64_t *)&g_skinFn)) { g_gamePins = 0; logf_("skinning call not found: pins are inferred"); }
+    {   uint8_t *rd = SCAN(PAT_REND);
+        if (rd && redirect_call(rd + 15, stubs + 112, (void *)&clothfix_rend_hook, &g_rend)) logf_("probe: render copy call +%#llx hooked", (unsigned long long)(rd + 15 - mod));
+        else logf_("probe: render copy call not found");
+    }
     if (sk) {
         g_skipCont = (uint64_t)(sk + 17); g_skipBack = (uint64_t)(sk + 17 + 0xC6);
         if (!write_jmp(sk, 17, (void *)&clothfix_skiphook)) sk = NULL;
@@ -865,7 +1309,25 @@ static int install(void) {
           (unsigned long long)(sk ? sk - mod : 0),
           (unsigned long long)(ca + 10 - mod), (unsigned long long)(cb + 11 - mod), (unsigned long long)(pa + 11 - mod), (unsigned long long)(pb + 12 - mod));
     logf_("patterns: %s", g_patlog);
+    {   uint8_t *nf = SCAN(PAT_NORMALS); g_normFn = (NormFn)nf;
+        logf_("normals +%#llx (%s)", (unsigned long long)(nf ? nf - mod : 0), nf ? "rebuilt from the shown cloth" : "not found: game normals"); }
     logf_("skin +%#llx (game pin data %s)", (unsigned long long)(skn ? skn + 15 - mod : 0), g_gamePins ? "on" : "off");
+    {   // exp15: owner lookup (optional: without it owners are "unknown" and the owner rule is off)
+        uint8_t *ph = SCAN(PAT_OWHUMAN), *pp = SCAN(PAT_OWPLAYER), *ps = SCAN(PAT_OWHORSE), *pm = SCAN(PAT_OWMODEL), *po = SCAN(PAT_OWNER);
+        if (ph && ps && pm && po) {
+            g_pedBase = (int32_t *)rip(ph + 16, 2, 6); g_pedTab = (uint8_t **)rip(ph + 29, 3, 7);
+            g_offPedIdx = *(int32_t *)(ph + 7); g_idxMask = *(uint32_t *)(ph + 12); g_pedEnt = *(int32_t *)(ph + 25);
+            g_offMiType = *(int32_t *)(ps + 2); g_miMask = ps[8]; g_miPed = ps[11]; g_offSpecies = *(int32_t *)(ps + 16); g_horseSpecies = *(uint32_t *)(ps + 20);
+            g_offArch = pm[3]; g_offHash = pm[11]; g_pzGlobal = (uint32_t *)rip(pm + 12, 2, 6);
+            g_offOwner = *(int32_t *)(po + 19);
+            if (pp && rip(pp + 11, 2, 6) == (void *)g_pedBase && rip(pp + 24, 3, 7) == (void *)g_pedTab) g_slotPlayer = *(int32_t *)(pp + 35);
+            g_ownOk = g_offOwner > 0 && g_offOwner < 0x400 && g_pedEnt > 0 && g_pedEnt < 0x1000 && g_offSpecies > 0 && g_offSpecies < 0x1000 && g_offPedIdx > 0 && g_offPedIdx < 0x1000;
+            if (g_pzGlobal && readable(g_pzGlobal, 4)) g_playerZero = *g_pzGlobal;
+        }
+        logf_("owner lookup %s: owner +%#x, archetype +%#x, model +%#x, type +%#x&%d==%d, species +%#x (horse %08x), ped table +%#llx/+%#llx entry %#x, player slot %#x, player_zero %08x",
+              g_ownOk ? "on" : "OFF (owners unknown, owner rule off)", g_offOwner, g_offArch, g_offHash, g_offMiType, g_miMask, g_miPed, g_offSpecies, g_horseSpecies,
+              (unsigned long long)(g_pedBase ? (uint8_t *)g_pedBase - mod : 0), (unsigned long long)(g_pedTab ? (uint8_t *)g_pedTab - mod : 0), g_pedEnt, g_slotPlayer, g_playerZero);
+    }
     return 1;
 }
 
@@ -935,24 +1397,33 @@ static DWORD WINAPI worker(LPVOID unused) {
 #ifdef CLOTHFIX_DEV
         {   // F9: world cloth smoothing, F12: exclude one active piece at a time (runs like vanilla)
             int f9 = focus && (GetAsyncKeyState(VK_F9) & 0x8000), f12 = focus && (GetAsyncKeyState(VK_F12) & 0x8000);
-            if (f9 && !fdown[0]) {   // F9: line-like pin rule (mane handling) on/off
-                static float saved = -1; if (saved < 0) saved = g_lineShape > 0 ? g_lineShape : 0.3f;
-                g_lineShape = g_lineShape > 0 ? 0.0f : saved;
-                logf_("F9: mane rule %s", g_lineShape > 0 ? "ON" : "OFF"); Beep(g_lineShape > 0 ? 1320 : 660, 60); Beep(g_lineShape > 0 ? 1320 : 660, 60); }
-            if (f12 && !fdown[2]) {
-                LARGE_INTEGER q; QueryPerformanceCounter(&q);
-                void *best = NULL; int bi = -1;
-                for (int i = 0; i < INST_N; i++) {
-                    void *key = g_inst[i].key;
-                    if (!key || q.QuadPart - g_inst[i].slot > g_qpf / 2) continue;
-                    if ((uintptr_t)key > (uintptr_t)g_excl && (!best || (uintptr_t)key < (uintptr_t)best)) { best = key; bi = i; }
-                }
-                g_excl = best;
-                if (best) { logf_("F12: excluding inst %p (type %d, path %s, verts %d)", best, g_inst[bi].ty, g_inst[bi].pk == 2 ? "B" : g_inst[bi].pk == 1 ? "A" : "?", g_inst[bi].ncl ? g_inst[bi].ncnt[0] : 0); Beep(1200, 80); }
-                else { logf_("F12: no piece excluded"); Beep(400, 200); }
+            if (f9 && !fdown[0]) { g_bdNormals = !g_bdNormals; logf_("F9: normals %s", g_bdNormals ? "rebuilt from the shown cloth" : "game (from the simulation state)");
+                if (g_bdNormals) { Beep(1000, 80); Beep(1000, 80); } else Beep(500, 200); }
+            if (f12 && !fdown[2]) { g_alphaCredit = !g_alphaCredit; logf_("F12: blend progress %s", g_alphaCredit ? "from step credit (exact phase)" : "old (time / last interval)");
+                if (g_alphaCredit) { Beep(1200, 80); Beep(1200, 80); } else Beep(400, 200); }
+            for (int i = 0; i < INST_N; i++) if (g_inst[i].onew) {   // new or changed owner of a character cloth piece
+                g_inst[i].onew = 0;
+                char bl[96]; int o = 0; bl[0] = 0;
+                for (int b = 0; b < 8 && b < g_inst[i].nbone && o < (int)sizeof bl - 12; b++) o += snprintf(bl + o, sizeof bl - o, "%s%x", b ? " " : "", (unsigned)g_inst[i].bones[b]);
+                uint32_t m = g_inst[i].omodel;
+                logf_("owner: inst %p -> %s (ped %p, model %08x%s, species %08x), verts %d, bones %d [%s]", g_inst[i].key, OW_NAME[g_inst[i].okind],
+                      g_inst[i].owner, m, m && m == g_playerZero ? " player_zero" : m == 0x00b69710u ? " player_three" : "", g_inst[i].ospecies,
+                      g_inst[i].ncl ? g_inst[i].ncnt[0] : 0, g_inst[i].nbone, bl);
             }
             int f10 = focus && (GetAsyncKeyState(VK_F10) & 0x8000);   // F10: pinned vertices follow the body / body-relative blend
-            if (f10 && !fdown[3]) { g_pinFollow = !g_pinFollow; logf_("F10: pin follow %s", g_pinFollow ? "ON" : "OFF"); Beep(g_pinFollow ? 1000 : 500, 200); }
+            if (f10 && !fdown[3]) { g_mountMode = (g_mountMode + 1) % 3;
+                logf_("F10: while riding %s", g_mountMode == 0 ? "same as on foot" : g_mountMode == 1 ? "game rate" : "keep the per-frame correction");
+                for (int b = 0; b <= g_mountMode; b++) Beep(1000, 80); }
+            int f7 = focus && (GetAsyncKeyState(VK_F7) & 0x8000);
+            if (f7 && !fdown[1] && g_trN >= 400) { g_trDone = 0; g_trN = 0; logf_("F7: trace started"); Beep(1500, 60); }
+            fdown[1] = f7 != 0;
+            if (g_trDone) { g_trDone = 0;
+                logf_("trace (S step, H held, N/n no body data, P plain hold, R late restore skipped; a = blend progress, mm = mean shown motion since last frame, cos = direction vs last frame's motion):");
+                int64_t q0 = g_tr[0].q;
+                for (int i = 0; i < 400; i += 4) { char b[400]; int o = 0;
+                    for (int j = i; j < i + 4 && j < 400; j++) o += snprintf(b + o, sizeof b - o, "| %7.1fms %dv %c a%.2f %5.2fmm cos%+.2f ", (double)(g_tr[j].q - q0) * 1000.0 / g_qpf, g_tr[j].n, g_tr[j].k, g_tr[j].a, g_tr[j].mm, g_tr[j].cs);
+                    logf_("%s", b); }
+                Beep(800, 60); }
             fdown[0] = f9 != 0; fdown[2] = f12 != 0; fdown[3] = f10 != 0;
         }
 #endif
@@ -967,12 +1438,27 @@ static DWORD WINAPI worker(LPVOID unused) {
 #ifdef CLOTHFIX_DEV
             for (int i = 0; i < INST_N; i++) if (g_inst[i].key && g_inst[i].calls) {
                 ClothBuf *cb0 = g_inst[i].ncl ? cb_get(g_inst[i].cloths[0], 0) : NULL;
-                logf_("   inst %p: queued %.1f/s, simulated %.1f/s, held %.1f/s, cloths %d (verts %d, pinned %d, game pins %d, pin shape %.3f), path %s, type %d, %s%s, pos %.1f %.1f %.1f",
+                logf_("   inst %p: queued %.1f/s, simulated %.1f/s, held %.1f/s, cloths %d (verts %d, pinned %d, game pins %d, pin shape %.3f), path %s, type %d, %s%s, pos %.1f %.1f %.1f, owner %s %08x%s",
                       g_inst[i].key, g_inst[i].calls / secs, g_inst[i].sims / secs, g_inst[i].held / secs, g_inst[i].ncl, g_inst[i].ncl ? g_inst[i].ncnt[0] : 0, cb0 && cb0->pinObs ? cb0->npin : -1, cb0 ? cb0->gpin : -1, cb0 && cb0->shapeN >= 0 ? cb0->shape : -1.0f,
-                      g_inst[i].pk == 2 ? "B" : g_inst[i].pk == 1 ? "A" : "?", g_inst[i].ty, g_inst[i].mob ? "moving" : "static", g_inst[i].norec >= 3 ? ", unsmoothable (game rate)" : "", g_inst[i].pc[0], g_inst[i].pc[1], g_inst[i].pc[2]);
+                      g_inst[i].pk == 2 ? "B" : g_inst[i].pk == 1 ? "A" : "?", g_inst[i].ty, g_inst[i].mob ? "moving" : "static", g_inst[i].norec >= 3 ? ", unsmoothable (game rate)" : "", g_inst[i].pc[0], g_inst[i].pc[1], g_inst[i].pc[2], (g_inst[i].ty & ~0x10) == 2 ? OW_NAME[g_inst[i].okind] : "-", g_inst[i].omodel, g_inst[i].mounted ? " riding" : "");
                 g_inst[i].calls = g_inst[i].sims = g_inst[i].held = 0;
             }
 #endif
+            logf_("probe: per-frame update calls %ld (no ctx %ld), render copy target set %ld, positions = recorded cloth %ld; body corrections before copy %ld, after %ld, no ctx %ld",
+                  (long)g_rdCalls, (long)g_rdNoCtx, (long)g_rdDest, (long)g_rdMatch, (long)g_corrBefore, (long)g_corrAfter, (long)g_corrNoCtx);
+            g_rdCalls = g_rdNoCtx = g_rdDest = g_rdMatch = g_corrBefore = g_corrAfter = g_corrNoCtx = 0;
+            logf_("body display %s: steps %ld, composed frames %ld, restored %ld, plain holds %ld, no body data %ld, aborted (>2 m) %ld",
+                  g_bd ? "ON" : "OFF", (long)g_bdSteps, (long)g_bdFrames, (long)g_bdRestore, (long)g_bdPlain, (long)g_bdNoSkin, (long)g_bdAbort);
+            g_bdSteps = g_bdFrames = g_bdRestore = g_bdPlain = g_bdNoSkin = g_bdAbort = 0;
+            logf_("restore mode %s, late restores skipped (game changed the cloth) %ld, normals rebuilt %ld", g_late ? "late" : "early", (long)g_lateSkip, (long)g_normDone); g_lateSkip = 0; g_normDone = 0;
+            for (int b = 0; b < CB_N; b++) { ClothBuf *c = &g_cb[b]; if (!c->cloth || c->nStep + c->nHeld < 30) continue;
+                logf_("   shown motion %dv: step frames %.2f mm (%d), held frames %.2f mm (%d)", c->n,
+                      c->nStep ? c->mStep / c->nStep * 1000 : 0.0, c->nStep, c->nHeld ? c->mHeld / c->nHeld * 1000 : 0.0, c->nHeld);
+                c->mStep = c->mHeld = 0; c->nStep = c->nHeld = 0; }
+            for (int b = 0; b < CB_N; b++) { ClothBuf *c = &g_cb[b]; if (!c->cloth || !c->skCalls) continue;
+                logf_("   skin %dv: calls %ld (held frames %ld), arg changes %ld (mask %#lx: 1 ctrl 2 a2 4 mats 8 nv 16 orig 32 bind 64 start 128 owner 256 owner matrix), target motion per call mean %.1f mm max %.1f mm",
+                      c->n, (long)c->skCalls, (long)c->skHeld, (long)c->skChg, (unsigned long)c->skChgMask, c->skMotN ? c->skMotSum / c->skMotN * 1000 : 0.0f, c->skMotMax * 1000);
+                c->skCalls = c->skHeld = c->skChg = c->skChgMask = c->skMotN = 0; c->skMotSum = c->skMotMax = 0; }
             g_holdA = g_holdB = g_interp = g_projHeld = g_frozen = g_skipSeen = g_skipBlend = g_pinFrames = 0;
             g_skinCalls = 0;
             lastHits = h; lastSkips = sk; lastT = now;
@@ -985,9 +1471,9 @@ static DWORD WINAPI worker(LPVOID unused) {
 CF_EXPORT int HotLoad(const HotHost *h) {
     g_h = h;
     snprintf(g_dir, sizeof g_dir, "%s", h->dir);
-    char lp[MAX_PATH]; snprintf(lp, sizeof lp, "%s\\ClothFixHot.log", g_dir);
+    char lp[MAX_PATH]; snprintf(lp, sizeof lp, "%s\\ClothFixDev16.log", g_dir);
     g_log = fopen(lp, "w");
-    logf_("RDR2 ClothFix " CF_VER " hot plugin (keys F8 on/off, F9/F10/F12 test) loaded");
+    logf_("RDR2 ClothFix " CF_VER " hot plugin (keys F8 on/off, F7 coat trace, F9 normals from shown cloth / game, F10 riding mode, F12 blend progress credit / old) loaded");
     g_stop = 0;
     g_thr = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     return 0;

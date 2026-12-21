@@ -2,6 +2,20 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
+## 1.6 (in development; dev17n = best build so far, 2026-12-21)
+- Body display for people's cloth (coats, bandanas): the 30 Hz simulation is never changed. Each frame the cloth
+  is drawn as the body's current pose plus the blended offset between the last two physics steps, and the real
+  simulation state is put back before the game simulates again. Fixes the steppy winter coat opening, coat parts
+  pressed on the holster stepping at 30 Hz when turning, and bandana clipping.
+- Owner lookup: each character cloth piece is matched to its owner (player, NPC, horse or other animal) from the
+  game's own data. Horse and animal cloth (manes) keep the plain blending, which does not shimmer.
+- Blend progress comes from the scheduler's step credit (exact phase to the next step); the old formula stopped
+  short or overshot when the step interval changed, so the cloth jumped at the step.
+- Normals are rebuilt from the shown cloth with the game's own function, so lighting no longer pops at each
+  30 Hz step (winter coat shimmer against the leg).
+- Test builds (`-DCLOTHFIX_DEV`): F7 coat trace, F9 normals fix, F10 riding mode, F12 blend progress. None of these
+  keys exist in normal builds.
+
 ## 1.5-beta2 (2026-12-16, in testing)
 - Pin follow: cloth parts pinned to the body (collars, bandanas, coat shoulders) follow the body every frame and only
   the free swing runs at 30 Hz, so bandanas no longer clip into the face. The pinned vertices are read from the game's
