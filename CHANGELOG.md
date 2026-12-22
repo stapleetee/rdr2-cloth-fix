@@ -6,7 +6,7 @@ Test builds (0.x) were made in an interactive session with in-game testing after
 Summary of the 1.6 betas (changes since 1.5-beta2):
 - Body display: clothes and horse manes are drawn every frame on the body's current pose plus their blended offset
   from it. Fixes the steppy winter coat opening, coats stepping where they touch the holster, bandana clipping and
-  mane bases trailing the neck. Normals are rebuilt from the shown shape, so lighting no longer pops at each step.
+  mane shimmer on some horses. Normals are rebuilt from the shown shape, so lighting no longer pops at each step.
 - Gun strap ends stay on the gun; the rest of the strap is still smoothed.
 - Wagon covers are simulated on every frame and no longer clip through the hoops and rails on bumps.
 - Safer state handling around F8, Dead Eye and cloth that leaves use; all 2048 blend buffers usable.
