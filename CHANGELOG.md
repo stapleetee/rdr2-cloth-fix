@@ -2,7 +2,28 @@
 
 Test builds (0.x) were made in an interactive session with in-game testing after each step.
 
-## 1.6-beta4 (2026-12-22, prerelease, not fully tested yet)
+## 1.6 (2026-12-22)
+Summary of the 1.6 betas (changes since 1.5-beta2):
+- Body display: clothes and horse manes are drawn every frame on the body's current pose plus their blended offset
+  from it. Fixes the steppy winter coat opening, coats stepping where they touch the holster, bandana clipping and
+  mane bases trailing the neck. Normals are rebuilt from the shown shape, so lighting no longer pops at each step.
+- Gun strap ends stay on the gun; the rest of the strap is still smoothed.
+- Wagon covers are simulated on every frame and no longer clip through the hoops and rails on bumps.
+- Safer state handling around F8, Dead Eye and cloth that leaves use; all 2048 blend buffers usable.
+- Code cleanup: unused modes, probes, test keys and the owner lookup removed. `PinFollow` and `PinLineShape` are gone
+  from the INI, `BlendLead` applies to world cloth only, `LogStats` is off by default.
+- README: the "not compatible with Saint Denis Police Uniform and John's Coat Physics Fix" note is removed. The stiff
+  coats it described also happen rarely in the unmodded game (reloading the outfit fixes them), so they were not
+  caused by that mod together with ClothFix.
+
+## 1.6-beta5 (2026-12-22)
+- Horse manes are drawn like clothes (body display): the base of the mane stays on the neck when the horse turns or
+  moves its head. With the plain blend it trailed the neck by up to a physics step, stretched and then snapped back.
+  The shimmer that body display once caused on manes was the lighting pop fixed in 1.6-beta1 (normals rebuild).
+- The owner lookup (player, NPC, horse) is removed: with manes drawn like clothes it no longer decided anything.
+  Five fewer code patterns and no reads of the game's ped tables. `BlendLead` now applies to world cloth only.
+
+## 1.6-beta4 (2026-12-22)
 - Cleanup of the wagon cover code and its comments, INI and README; cloth motion is the same as in beta3. Whether a
   cover gets its extra simulations is now decided per piece instead of by a flag shared by all cloth.
 

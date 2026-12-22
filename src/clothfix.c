@@ -15,9 +15,9 @@
 //    call and its per-frame correction are skipped.
 //  * World cloth (tents, flags, gun straps, gear) keeps the game's own rate by default: the game already simulates
 //    it only every few frames. Wagon covers are the exception: they are simulated on every frame.
-//  * Clothes of people are shown by "body display": the body's pose of this frame plus the cloth's offset from the
-//    body, blended between the last two steps.
-//  * Animal cloth (manes) and world cloth get a "plain blend" between the last two simulated shapes.
+//  * Character cloth (clothes and horse manes) is shown by "body display": the body's pose of this frame plus the
+//    cloth's offset from the body, blended between the last two steps.
+//  * World cloth gets a "plain blend" between the last two simulated shapes.
 //  * Either way the real simulation state is put back before the game simulates again.
 //  * Slow motion (Dead Eye etc.) is left to the game.
 //
@@ -43,7 +43,7 @@ static HANDLE g_thr;
 #define CF_EXPORT __declspec(dllexport)
 #endif
 
-#define CF_VER "1.6-beta4"
+#define CF_VER "1.6"
 #define CF_TESTED "1.0.1491.50"
 
 // ---- game structures (b1491.50) ----
@@ -69,7 +69,7 @@ static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ?
 // ---- settings (ClothFix.ini) ----
 static volatile LONG g_enabled = 1;
 static float g_ref = 30.0f;     // RefHz
-static float g_lead = 0.5f;     // BlendLead, plain blend only: 0 = one step behind, 1 = predicts ahead
+static float g_lead = 0.5f;     // BlendLead, plain blend (world cloth) only: 0 = one step behind, 1 = predicts ahead
 static int g_blendWorld = 1, g_blendChar = 1;   // Interpolation with SmoothWorldCloth / InterpolateCharacter
 static int g_holdCorr = 1;      // HoldCorrection
 static int g_holdOther = 0;     // HoldOther, world cloth: 0 game rate, 1 all held, 2 all but static cloth held
@@ -106,7 +106,6 @@ static void logf_(const char *fmt, ...) {
 #define INST_PROBES 32
 #define MAX_CLOTHS 4            // cloth arrays tracked per instance
 enum { PATH_UNKNOWN = 0, PATH_WORLD, PATH_CHARACTER };
-enum { OW_UNKNOWN = 0, OW_PLAYER, OW_HUMAN, OW_HORSE, OW_ANIMAL, OW_NONE };
 
 typedef struct {
     void *key;                      // the game's instance pointer, NULL = free
@@ -119,7 +118,6 @@ typedef struct {
     // what it is
     int path, type;                 // PATH_*, CT_*
     int moved, hasPos; float pos0[3];   // static cloth that moved is not static
-    void *owner; int64_t ownerTime; int okind; uint32_t omodel;   // owner ped, when it was looked up, OW_*, model hash
     // position arrays of its last simulation
     float *cloths[MAX_CLOTHS]; int ncnt[MAX_CLOTHS]; int ncl;
 #ifdef CLOTHFIX_DEV
@@ -156,7 +154,6 @@ static Inst *inst_get(void *key, int64_t now) {
     }
     return NULL;
 }
-static int is_animal(const Inst *in) { return in->okind == OW_HORSE || in->okind == OW_ANIMAL; }
 // Known from its first simulation on (the vertex count comes from there).
 static int is_cover(const Inst *in) { return in->type == CT_PROP && in->ncl > 0 && in->ncnt[0] >= COVER_MIN_VERTS; }
 
@@ -171,8 +168,8 @@ typedef struct {
     float alphaSkip;                // the same for frames where the game itself skips world cloth
 } JobCtx;
 static JobCtx *job_ctx(void) { JobCtx *ctx = TlsGetValue(g_tls); return ctx && ctx->in ? ctx : NULL; }
-// Clothes of people are shown by body display, everything else by the plain blend.
-static int uses_bd(const Inst *in, int path) { return path && !is_animal(in); }
+// Character cloth (clothes, horse manes) is shown by body display, world cloth by the plain blend.
+static int uses_bd(int path) { return path != 0; }
 
 // ---- blend buffers: one per position array ----
 #define CB_BITS 11
@@ -241,7 +238,7 @@ static ClothBuf *inst_buf(const Inst *in, int k) {
     return c && c->n > 0 && c->n == in->ncnt[k] ? c : NULL;
 }
 
-// ---- plain blend (animal cloth, world cloth) ----
+// ---- plain blend (world cloth) ----
 // The game also adjusts the positions outside the simulation step (collisions etc.), so the blend is applied as an
 // offset on top of whatever is there: shown = real + (old - new) * k, with k going from 1 - lead to -lead.
 // Before the next simulation the offset is taken out again, so physics sees the real state.
@@ -306,7 +303,7 @@ static int blend_usable(ClothBuf *c, const float *pos) {
     return 1;
 }
 // Blend factor for progress a. With blending switched off the newest shape is shown.
-static float blend_factor(int character, float a) { return (character ? g_blendChar : g_blendWorld) ? 1.0f - a - g_lead : 0.0f; }
+static float blend_factor(float a) { return g_blendWorld ? 1.0f - a - g_lead : 0.0f; }
 
 static void blend_all(Inst *in, float target, volatile LONG *counter) {
     for (int k = 0; k < in->ncl; k++) {
@@ -323,7 +320,7 @@ static void blend_remove_all(Inst *in) {
     }
 }
 
-// ---- body display (clothes of people) ----
+// ---- body display (character cloth: clothes, horse manes) ----
 // Snapshot, at each real step: every vertex's offset from its own body target in the owner's model frame:
 //   m_i = R * pos_i - tg_i   (tg = the game's skinning output for this step, R = owner rotation)
 // Compose, every frame: shown_i = (tg_now_i + m_old_i + (m_new_i - m_old_i) * alpha) rotated back by R_now.
@@ -375,7 +372,7 @@ static void bd_restore(Inst *in) {
 static int bd_pre(JobCtx *ctx) {
     Inst *in = ctx->in;
     int ok = in->ncl > 0;
-    for (int k = 0; k < in->ncl; k++) {   // owner just became known: take out a plain blend from before
+    for (int k = 0; k < in->ncl; k++) {   // take out any plain blend left from before
         ClothBuf *c = inst_buf(in, k);
         if (blend_usable(c, in->cloths[k])) blend_remove(c, in->cloths[k]);
         if (c) c->valid = 0;
@@ -490,10 +487,10 @@ int __attribute__((used)) clothfix_pre(int path) {
     Inst *in = ctx->in;
     ctx->called = 1; ctx->path = path;
     in->path = path ? PATH_CHARACTER : PATH_WORLD;
-    if (uses_bd(in, path)) return bd_pre(ctx);
+    if (uses_bd(path)) return bd_pre(ctx);
     if (ctx->hold) {
-        if (path) COUNT(heldChar); else COUNT(heldWorld);
-        blend_all(in, blend_factor(path, ctx->alpha), &g_st.blended);
+        COUNT(heldWorld);
+        blend_all(in, blend_factor(ctx->alpha), &g_st.blended);
         return 1;
     }
     blend_remove_all(in);
@@ -504,13 +501,12 @@ void __attribute__((used)) clothfix_post(void *ctrl, uint8_t *a2) {
     JobCtx *ctx = job_ctx();
     if (!ctx) return;
     Inst *in = ctx->in;
-    if (uses_bd(in, ctx->path)) { bd_post(ctx); bd_normals(ctrl, a2); return; }
-    if (ctx->path) in->noData = in->ncl ? 0 : in->noData + 1;
+    if (uses_bd(ctx->path)) { bd_post(ctx); bd_normals(ctrl, a2); return; }
     for (int k = 0; k < in->ncl; k++) {
         ClothBuf *c = cb_get(in->cloths[k], 1);
         if (!c || !cb_ensure(c, in->ncnt[k])) continue;
-        c->strap = !ctx->path && in->type == CT_PROP;
-        blend_start(c, in->cloths[k], blend_factor(ctx->path, ctx->alpha));
+        c->strap = in->type == CT_PROP;
+        blend_start(c, in->cloths[k], blend_factor(ctx->alpha));
     }
 }
 // At the core step call (rdx = cloth object): remember which arrays this simulation moves.
@@ -551,7 +547,7 @@ int __attribute__((used)) clothfix_skipped(void) {
         return 1;
     }
     COUNT(gameSkips);
-    if (ctx && g_blendWorld) blend_all(ctx->in, blend_factor(0, ctx->hold ? ctx->alpha : ctx->alphaSkip), &g_st.skipsBlended);
+    if (ctx && g_blendWorld) blend_all(ctx->in, blend_factor(ctx->hold ? ctx->alpha : ctx->alphaSkip), &g_st.skipsBlended);
     return 0;
 }
 // The game's skinning call inside the path B simulation (rcx = characterClothController): keep its output (body
@@ -561,7 +557,7 @@ static SkinFn g_skinFn;
 static void clothfix_skin(void *ctrl, uint64_t a2, void *mats, uint64_t nv, void *orig, void *bind, uint64_t a7, void *out, void *owner) {
     g_skinFn(ctrl, a2, mats, nv, orig, bind, a7, out, owner);
     JobCtx *ctx = job_ctx(); float *pos; int n;
-    if (!ctx || !uses_bd(ctx->in, ctx->path) || !ctrl || !out || !owner) return;
+    if (!ctx || !uses_bd(ctx->path) || !ctrl || !out || !owner) return;
     if (!ctrl_positions(ctrl, &pos, &n) || n != (int)(uint32_t)nv) return;
     const float *M = AT(const float *, owner, OWNER_ROT);
     if (!M) return;
@@ -572,63 +568,11 @@ static void clothfix_skin(void *ctrl, uint64_t a2, void *mats, uint64_t nv, void
     c->tgFresh = 1;
 }
 
-// ---- owner lookup (read from the game) ----
-// [inst + owner] = owner ped of a character cloth instance. The checks copy the game's natives: IS_PED_HUMAN (ped
-// table slot 0 empty), IS_PED_A_PLAYER (slot 0xf0 set), _IS_THIS_MODEL_A_HORSE (archetype type == ped and species ==
-// "species_horse"). Every offset is read from the game code by pattern at install; if one is missing, owners stay
-// "unknown" and animal cloth is treated like clothes.
-#ifdef CLOTHFIX_DEV
-static const char *const OW_NAME[] = { "unknown", "player", "human", "horse", "animal", "none" };
-#endif
-static struct {
-    int ok;
-    int owner, arch, model, pedIdx, entSize, playerSlot, miType, miMask, miPed, species;
-    uint32_t idxMask, horse;
-    int32_t *pedBase; uint8_t **pedTab;
-} g_own = { .playerSlot = -1 };
-
-static int readable(const void *p, size_t n) {
-    uintptr_t a = (uintptr_t)p;
-    if (a < 0x10000 || a > 0x7FFFFFFEFFFFull) return 0;
-    while (n > 0) {
-        MEMORY_BASIC_INFORMATION mi;
-        if (!VirtualQuery((void *)a, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
-            || !(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return 0;
-        uintptr_t end = (uintptr_t)mi.BaseAddress + mi.RegionSize;
-        if (a + n <= end) return 1;
-        n -= end - a; a = end;
-    }
-    return 1;
-}
-static int max2(int a, int b) { return a > b ? a : b; }
-static int owner_kind(void *ped, uint32_t *model) {
-    *model = 0;
-    if (!ped) return OW_NONE;
-    if (!g_own.ok || ((uintptr_t)ped & 7) || !readable(ped, (size_t)max2(g_own.pedIdx, g_own.arch) + 8)) return OW_UNKNOWN;
-    uint8_t *arch = AT(uint8_t *, ped, g_own.arch);
-    if (!arch || ((uintptr_t)arch & 7) || !readable(arch, (size_t)max2(max2(g_own.species, g_own.model), g_own.miType) + 4)) return OW_UNKNOWN;
-    *model = AT(uint32_t, arch, g_own.model);
-    if ((arch[g_own.miType] & g_own.miMask) != g_own.miPed) return OW_UNKNOWN;   // owner is not a ped
-    if (AT(uint32_t, arch, g_own.species) == g_own.horse) return OW_HORSE;
-    uint8_t *tab = *g_own.pedTab;
-    uint32_t id = (AT(uint32_t, ped, g_own.pedIdx) & g_own.idxMask) - (uint32_t)*g_own.pedBase;
-    if (!tab || id > g_own.idxMask) return OW_UNKNOWN;
-    uint8_t *e = tab + (size_t)id * (size_t)g_own.entSize;
-    if (!readable(e, (size_t)g_own.entSize)) return OW_UNKNOWN;
-    if (AT(void *, e, 0) != NULL) return OW_ANIMAL;   // IS_PED_HUMAN is false
-    return g_own.playerSlot >= 0 && AT(void *, e, g_own.playerSlot) != NULL ? OW_PLAYER : OW_HUMAN;
-}
-
 // ---- scheduler ----
-// Refresh what we know about a piece: type, owner (character cloth), whether static cloth moves.
-static void inst_identify(Inst *in, void *inst, int64_t now) {
+// Refresh what we know about a piece: type, whether static cloth moves.
+static void inst_identify(Inst *in, void *inst) {
     in->type = AT(int, inst, INST_TYPE);
-    if ((in->type & ~0x10) == CT_CHARACTER && g_own.ok) {
-        void *owner = AT(void *, inst, g_own.owner);
-        if (owner != in->owner || !in->ownerTime || now - in->ownerTime > 2 * g_qpf) {   // the address may be reused
-            in->okind = owner_kind(owner, &in->omodel); in->owner = owner; in->ownerTime = now;
-        }
-    } else if (in->type == CT_STATIC) {
+    if (in->type == CT_STATIC) {
         const float *m = AT(const float *, inst, INST_MATRIX);
         if (!m || !(fabsf(m[12]) < 1e5f && fabsf(m[13]) < 1e5f && fabsf(m[14]) < 1e5f)) return;
         if (!in->hasPos) { memcpy(in->pos0, m + 12, sizeof in->pos0); in->hasPos = 1; }
@@ -670,7 +614,7 @@ float __attribute__((used)) clothfix_schedule(float step, uint8_t *job) {
     if (!in) return step;                                  // table busy: vanilla
     if (now - in->queued > g_qpf / 4) in->ncl = 0;         // not queued for a while: forget its cloth arrays
     DEV_COUNT(in, calls);
-    inst_identify(in, inst, now);
+    inst_identify(in, inst);
     in->gameRate = wants_game_rate(in);
     int sim = take_step(in, now);
     if (sim) DEV_COUNT(in, sims); else { COUNT(held); DEV_COUNT(in, held); }
@@ -817,13 +761,6 @@ static const int PAT_COREB[] = {0xB1,0x01, 0x66,0x0F,0x7F,0xA4,0x24,0xA0,0x00,0x
 static const int PAT_SKIN[] = {0x49,0x8B,0x80,0xB0,0x00,0x00,0x00, 0x4D,0x8B,0xC5, 0x48,0x89,0x44,0x24,0x20, 0xE8,-1,-1,-1,-1};
 // render normals function 0x29f8cd0 (optional)
 static const int PAT_NORMALS[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48,0x89,0x68,0x10,0x48,0x89,0x70,0x18,0x48,0x89,0x78,0x20,0x41,0x56,0x48,0x83,0xEC,0x50,0x48,0x8B,0xBC,0x24,0x88,0x00,0x00,0x00,0x48,0x8B,0xD9};
-// owner lookup (optional). IS_PED_HUMAN body +0xfda3e5, IS_PED_A_PLAYER body +0xcc8cec,
-// _IS_THIS_MODEL_A_HORSE body +0xfde634, cloth callback +0x6d68cb (model hash), cloth job +0x2d2b8ea (owner field)
-static const int PAT_OWHUMAN[] = {0x48,0x85,0xC0, 0x74,-1, 0x8B,0x80,0x9C,0x00,0x00,0x00, 0x25,0xFF,0xFF,0x01,0x00, 0x2B,0x05,-1,-1,-1,-1, 0x48,0x69,0xC8,0x48,0x01,0x00,0x00, 0x48,0x8B,0x05,-1,-1,-1,-1, 0x48,0x83,0x3C,0x01,0x00, 0x0F,0x94,0xC3};
-static const int PAT_OWPLAYER[] = {0x8B,0x81,0x9C,0x00,0x00,0x00, 0x25,0xFF,0xFF,0x01,0x00, 0x2B,0x05,-1,-1,-1,-1, 0x48,0x69,0xC8,0x48,0x01,0x00,0x00, 0x48,0x8B,0x05,-1,-1,-1,-1, 0x48,0x83,0xBC,0x01,0xF0,0x00,0x00,0x00,0x00, 0x0F,0x95,0xC0, 0xC3};
-static const int PAT_OWHORSE[] = {0x8A,0x8A,0xA3,0x00,0x00,0x00, 0x80,0xE1,0x07, 0x80,0xF9,0x06, 0x75,-1, 0x81,0xBA,0x00,0x03,0x00,0x00, -1,-1,-1,-1, 0x0F,0x94,0xC0};
-static const int PAT_OWMODEL[] = {0x49,0x8B,0x40,0x20, 0x48,0x85,0xC0, 0x74,0x03, 0x8B,0x40,0x60, 0x3B,0x05};
-static const int PAT_OWNER[] = {0x48,0x8B,0x05,-1,-1,-1,-1, 0x44,0x88,0x75,0x08, 0x48,0x85,0xC0, 0x74,-1, 0x48,0x8B,0x8E,0xC0,0x01,0x00,0x00, 0x48,0x8D,0x55,0x08, 0xFF,0xD0};
 
 // Patches made so far, so a failed install can be undone.
 static struct { uint8_t *at; size_t n; uint8_t orig[32]; } g_patch[16];
@@ -920,22 +857,6 @@ static void game_version(char *out, size_t cap) {
     free(buf);
 }
 
-static void find_owner_offsets(uint8_t *text, size_t size) {
-    uint8_t *ph = SCAN(PAT_OWHUMAN), *pp = SCAN(PAT_OWPLAYER), *ps = SCAN(PAT_OWHORSE), *pm = SCAN(PAT_OWMODEL), *po = SCAN(PAT_OWNER);
-    if (ph && ps && pm && po) {
-        g_own.pedBase = (int32_t *)rip(ph + 16, 2, 6); g_own.pedTab = (uint8_t **)rip(ph + 29, 3, 7);
-        g_own.pedIdx = AT(int32_t, ph, 7); g_own.idxMask = AT(uint32_t, ph, 12); g_own.entSize = AT(int32_t, ph, 25);
-        g_own.miType = AT(int32_t, ps, 2); g_own.miMask = ps[8]; g_own.miPed = ps[11];
-        g_own.species = AT(int32_t, ps, 16); g_own.horse = AT(uint32_t, ps, 20);
-        g_own.arch = pm[3]; g_own.model = pm[11];
-        g_own.owner = AT(int32_t, po, 19);
-        if (pp && rip(pp + 11, 2, 6) == (void *)g_own.pedBase && rip(pp + 24, 3, 7) == (void *)g_own.pedTab) g_own.playerSlot = AT(int32_t, pp, 35);
-        g_own.ok = g_own.owner > 0 && g_own.owner < 0x400;
-    }
-    logf_("owner lookup %s: owner +%#x, archetype +%#x, model +%#x, type +%#x&%d==%d, species +%#x (horse %08x), ped index +%#x, table entry %#x, player slot %d",
-          g_own.ok ? "on" : "OFF (animal cloth is treated like clothes)", g_own.owner, g_own.arch, g_own.model, g_own.miType, g_own.miMask, g_own.miPed,
-          g_own.species, g_own.horse, g_own.pedIdx, g_own.entSize, g_own.playerSlot);
-}
 
 // 1 = installed, 0 = game code not there (yet), -1 = can't install (nothing stays patched).
 static int install(void) {
@@ -961,10 +882,9 @@ static int install(void) {
 
     // Optional: the fix works without them, but shows less smoothly.
     uint8_t *skip = SCAN(PAT_SKIPA), *skin = SCAN(PAT_SKIN), *norm = SCAN(PAT_NORMALS);
-    find_owner_offsets(text, size);
     logf_("patterns: %s", g_patlog);
     if (!skip) logf_("world cloth skip site not found: world cloth is not smoothed, wagon covers can clip");
-    if (!skin) logf_("skinning call not found: clothes of people can't be smoothed and run at the game's rate");
+    if (!skin) logf_("skinning call not found: character cloth (clothes, horse manes) can't be smoothed and runs at the game's rate");
     if (!norm) logf_("normals function not found: light on clothes can flicker");
     g_normFn = (NormFn)norm;
 
@@ -1046,7 +966,7 @@ static void poll_toggle(void) {
 #define TAKE(field) ((long)InterlockedExchange(&g_st.field, 0))
 static void log_stats(double secs) {
     long jobs = TAKE(jobs), held = TAKE(held);
-    logf_("fix %s: cloth jobs %.1f/s, simulated %.1f/s, held frames world %ld people+animals %ld, corrections held %ld",
+    logf_("fix %s: cloth jobs %.1f/s, simulated %.1f/s, held frames world %ld character %ld, corrections held %ld",
           g_enabled ? "ON" : "OFF", jobs / secs, (jobs - held) / secs, TAKE(heldWorld), TAKE(heldChar), TAKE(corrHeld));
     logf_("   plain blend: %ld on held frames, %ld on the game's own skips (of %ld), frozen verts %ld, gun strap ends found %ld",
           TAKE(blended), TAKE(skipsBlended), TAKE(gameSkips), TAKE(frozen), (long)g_strapEnds);
@@ -1057,10 +977,10 @@ static void log_stats(double secs) {
     for (int i = 0; i < INST_N; i++) {
         Inst *in = &g_inst[i];
         if (!in->key || !in->calls) continue;
-        logf_("   inst %p: queued %.1f/s, simulated %.1f/s, held %.1f/s, cloths %d (verts %d), path %s, type %d%s%s, owner %s %08x",
+        logf_("   inst %p: queued %.1f/s, simulated %.1f/s, held %.1f/s, cloths %d (verts %d), path %s, type %d%s%s",
               in->key, in->calls / secs, in->sims / secs, in->held / secs, in->ncl, in->ncl ? in->ncnt[0] : 0,
               in->path == PATH_CHARACTER ? "B" : in->path == PATH_WORLD ? "A" : "?", in->type, in->moved ? ", moved" : "",
-              in->noData >= 3 ? ", can't be smoothed (game rate)" : "", OW_NAME[in->okind], in->omodel);
+              in->noData >= 3 ? ", can't be smoothed (game rate)" : "");
         in->calls = in->sims = in->held = 0;
     }
 #endif
@@ -1079,7 +999,7 @@ static DWORD WINAPI worker(LPVOID unused) {
         logf_("not installed: the game runs unmodified. Patterns: %s", g_patlog[0] ? g_patlog : "not searched");
         return 0;
     }
-    logf_("installed: RefHz=%.0f, blending people+animals %s, world %s, lead %.2f, HoldCorrection %d, HoldOther %d, fix %s",
+    logf_("installed: RefHz=%.0f, blending character cloth %s, world %s, lead %.2f, HoldCorrection %d, HoldOther %d, fix %s",
           g_ref, g_blendChar ? "on" : "off", g_blendWorld ? "on" : "off", g_lead, g_holdCorr, g_holdOther, g_enabled ? "ON" : "OFF");
     for (DWORD last = GetTickCount(); !stopping(); Sleep(50)) {
         poll_toggle();
