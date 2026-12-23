@@ -1,7 +1,7 @@
 # RDR2 High-FPS Cloth Fix
 
 In Red Dead Redemption 2 (PC), cloth physics depends on the frame rate. Above 30 FPS, coats, straps and
-horse manes hang limp and move less. This mod makes cloth behave at any frame rate the way it
+horse manes move too fast and react wildly to wind. This mod makes cloth behave at any frame rate the way it
 does at 30 FPS, and keeps its motion smooth.
 
 Tested with RDR2 1.0.1491.50 (Steam), story mode. Do not use it in Red Dead Online.
